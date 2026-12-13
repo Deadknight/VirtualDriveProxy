@@ -45,9 +45,9 @@ struct State {
  std::string preset="v8_cross_plane", engine_json; int listener=0,volume=80,music=100,coast=12,throttle_test=35,test_kph=36,duration=60; bool combustion=true,test_enabled=false,synthetic=false; double music_smooth=1,redline=6000,boost=0; int configured_rpm=0,configured_gear=0; bool configured_manual=false;
  std::array<int,10> component_gain{100,100,50,100,0,0,15,0,100,0}; unsigned mask=335; // exhaust, bay, intake, body, hiss, turbo
  bool production=false,auto_start=true,paused=false,blocked=false,faulted=false,profile_ok=true,normalize=true; int production_music=100,production_gain=40; double normalizer=1; uint64_t failures=0; std::array<uint8_t,16384> scratch{};
- int overboost=100,stereo_width=65,duck_percent=20; bool stereo_enabled=false,duck_enabled=true,ducked=false;
- std::array<double,336> stereo_delay{}; size_t stereo_pos=0; double boost_smooth=1,width_smooth=0,duck_smooth=1;
- void reset_output(){stereo_delay.fill(0);stereo_pos=0;boost_smooth=1;width_smooth=0;duck_smooth=ducked?duck_percent/100.:1.;}
+ int overboost=100,stereo_width=65,duck_percent=20,background_mix=100,engine_pos=0,exhaust_pos=2,spatial_listener=2,cabin_reflections=35,bass_focus=80; bool spatial_enabled=false; bool stereo_enabled=false,duck_enabled=true,ducked=false;
+ std::array<double,336> stereo_delay{}; size_t stereo_pos=0; std::array<double,912> spatial_delay{}; size_t spatial_pos=0; double low=0,spatial_blend=0,placement_smooth=0,reflection_smooth=0,bass_smooth=0,mix_smooth=1,spread_smooth=1; double boost_smooth=1,width_smooth=0,duck_smooth=1;
+ void reset_output(){stereo_delay.fill(0);stereo_pos=0;spatial_delay.fill(0);spatial_pos=0;low=spatial_blend=placement_smooth=reflection_smooth=bass_smooth=0;mix_smooth=1.;spread_smooth=1.;boost_smooth=1;width_smooth=0;duck_smooth=ducked?duck_percent/100.:1.;}
  double effective_load=0; double idle=850,wheel_radius=.33,final_drive=3.55; int up_percent=85,down_rpm=1450; std::array<double,10> ratios{3.5,2.2,1.55,1.19,.94,.78}; int ratio_count=6; vd::MotionEstimate motion; bool interpolate=true,gps_fusion=true;
  double drive_speed()const{return synthetic?double(test_kph):interpolate?motion.estimate(secs(),true,gps_fusion):kph;}
  void apply_mix(){if(!motor)return;std::array<float,10> gates{};for(unsigned i=0;i<10;++i)gates[i]=(mask&(1u<<i))?component_gain[i]/100.f:0.f;revforge_sound_set_virtualdrive_mix(motor.get(),gates.data());revforge_sound_set_listener(motor.get(),listener);revforge_sound_set_volume(motor.get(),volume/100.f);}
@@ -96,6 +96,11 @@ struct State {
   double sum=0,peak=0,motor_sum=0;size_t count=0;
   const double output_smooth=1.-std::exp(-1./(rate*.020));
   const size_t delay_len=std::max<size_t>(1,std::min(stereo_delay.size(),size_t(rate*7/1000)));
+  const size_t refl_len=std::max<size_t>(1,std::min(spatial_delay.size(),size_t(rate*19/1000)));
+  const double lp=1.-std::exp(-2.*3.141592653589793*180./rate);
+  const double placement=std::clamp((exhaust_pos==0?.65:exhaust_pos==1?-.65:0.)+(spatial_listener==0?.20:spatial_listener==1?-.20:0.),-1.,1.);
+  const double cabin=std::clamp(cabin_reflections/100.*(engine_pos==0?.75:engine_pos==2?1.25:1.),0.,1.);
+  const double spread=exhaust_pos==3?.70:exhaust_pos==2?1.:.90;
   if(!tone&&!prepare())return;
   const double speed=gear_source!=0&&gear_known()&&real_gear==101?0.:drive_speed();const double wrpm=speed/3.6/(2*3.141592653589793*wheel_radius)*60.;
   auto wheel_rpm=[&](int g){return wrpm*ratios[g-1]*final_drive;};
@@ -119,8 +124,14 @@ struct State {
  duck_smooth+=((!tone&&ducked?duck_percent/100.:1.)-duck_smooth)*output_smooth;
  if(tone){boost_smooth=duck_smooth=1.;width_smooth=0.;}
  const double delayed=stereo_delay[stereo_pos];stereo_delay[stereo_pos]=mid;stereo_pos=(stereo_pos+1)%delay_len;
- const double side=.22*width_smooth*(mid-delayed);
- double left=(mid+side)*boost_smooth*duck_smooth,right=(mid-side)*boost_smooth*duck_smooth;
+ const double reflected=spatial_delay[spatial_pos];spatial_delay[spatial_pos]=mid;spatial_pos=(spatial_pos+1)%refl_len;
+ low+=(mid-low)*lp;spatial_blend+=((!tone&&stereo_enabled&&spatial_enabled&&ch==2?1.:0.)-spatial_blend)*output_smooth;
+ placement_smooth+=(placement-placement_smooth)*output_smooth;reflection_smooth+=(cabin-reflection_smooth)*output_smooth;bass_smooth+=(bass_focus/100.-bass_smooth)*output_smooth;spread_smooth+=(spread-spread_smooth)*output_smooth;
+ const double high=mid-bass_smooth*low,legacy=.22*width_smooth*(mid-delayed);
+ const double spatial_side=width_smooth*(spread_smooth*(.22*(mid-delayed)+.20*reflection_smooth*(mid-reflected))+.13*placement_smooth*high)*(1.-.65*bass_smooth*std::abs(low)/(std::abs(mid)+std::abs(low)+.001));
+ const double side=legacy+(spatial_side-legacy)*spatial_blend;
+ mix_smooth+=((tone||!production?1.:background_mix/100.)-mix_smooth)*output_smooth;
+ double left=(mid+side)*boost_smooth*duck_smooth*mix_smooth,right=(mid-side)*boost_smooth*duck_smooth*mix_smooth;
  const double maximum=std::max(std::abs(left),std::abs(right));
  // Preserve original production cap, except opt-in boost/stereo uses a smooth shared knee.
  const bool enhanced=!tone&&(overboost>100||boost_smooth>1.000001||width_smooth>0.000001);
@@ -186,6 +197,13 @@ extern "C" void vd_set_setting(int id,int v){
  case 43:if(s.imu_axis!=std::clamp(v,-3,4)){s.native.clear_fit();s.native.speed=s.native.speed_at=-1;}s.imu_axis=std::clamp(v,-3,4);s.imu_used=false;break;
  case 44:s.pitch_sign=std::clamp(v,-1,1);break;
  case 45:s.parking_assist=v!=0;break;
+ case 46:s.background_mix=std::clamp(v,0,100);break;
+ case 47:s.spatial_enabled=v!=0;break;
+ case 48:s.engine_pos=std::clamp(v,0,2);break;
+ case 49:s.exhaust_pos=std::clamp(v,0,3);break;
+ case 50:s.spatial_listener=std::clamp(v,0,2);break;
+ case 51:s.cabin_reflections=std::clamp(v,0,100);break;
+ case 52:s.bass_focus=std::clamp(v,0,100);break;
  default:if(id>=20&&id<30){s.component_gain[id-20]=std::clamp(v,0,100);s.apply_mix();}break;
  }}
 extern "C" void vd_set_ratios_n(const double* v,size_t n){if(!v||n<2||n>10)return;for(size_t i=0;i<n;++i)if(!std::isfinite(v[i])||v[i]<.25||v[i]>6||(i&&v[i]>=v[i-1]))return;std::copy(v,v+n,s.ratios.begin());s.ratio_count=int(n);s.gear=std::clamp(s.gear,1,s.ratio_count);}
@@ -229,7 +247,7 @@ extern "C" const char* vd_status(){s.expire();static char b[1200];std::snprintf(
 
 extern "C" const char* vd_audio_status(){static char b[1400];const auto& a=s.audio;std::snprintf(b,sizeof b,"{\"tone\":%s,\"rendered\":%llu,\"unchanged\":%llu,\"changed_samples\":%llu,\"nonfinite_samples\":%llu,\"source_peak\":%.8f,\"source_rms\":%.8f,\"delta_peak\":%.8f,\"delta_rms\":%.8f,\"music_rms\":%.8f,\"motor_rms\":%.8f,\"output_rms\":%.8f,\"clipped_samples\":%llu,\"effective_load\":%.5f,\"preset\":\"%s\",\"listener\":%d,\"music_percent\":%d,\"motor_volume\":%d,\"component_mask\":%u,\"test_speed_enabled\":%s,\"synthetic_active\":%s,\"effective_speed_kph\":%.1f,\"test_throttle_percent\":%d,\"bench_duration_sec\":%d}",s.tone?"true":"false",(unsigned long long)a.rendered,(unsigned long long)a.unchanged,(unsigned long long)a.changed_samples,(unsigned long long)a.invalid,a.source_peak,a.source_rms,a.delta_peak,a.delta_rms,a.music_rms,a.motor_rms,a.output_rms,(unsigned long long)a.clipped,s.effective_load,s.preset.c_str(),s.listener,s.music,s.volume,s.mask,s.test_enabled?"true":"false",s.synthetic?"true":"false",s.drive_speed(),s.throttle_test,s.duration);return b;}
 
-extern "C" const char* vd_runtime_status(){static char b[512];std::snprintf(b,sizeof b,"{\"production\":%s,\"state\":\"%s\",\"paused\":%s,\"blocked\":%s,\"renderer_failures\":%llu,\"normalizer\":%.3f,\"production_gain\":%d,\"production_music\":%d,\"overboost_percent\":%d,\"stereo_enabled\":%s,\"stereo_active\":%s,\"stereo_width_percent\":%d,\"duck_enabled\":%s,\"ducked\":%s,\"duck_percent\":%d}",s.production?"true":"false",s.runtime(),s.paused?"true":"false",(s.blocked||s.faulted)?"true":"false",(unsigned long long)s.failures,s.normalizer,s.production_gain,s.production_music,s.overboost,s.stereo_enabled?"true":"false",(s.stereo_enabled&&s.ch==2)?"true":"false",s.stereo_width,s.duck_enabled?"true":"false",s.ducked?"true":"false",s.duck_percent);return b;}
+extern "C" const char* vd_runtime_status(){static char b[1024];std::snprintf(b,sizeof b,"{\"production\":%s,\"state\":\"%s\",\"paused\":%s,\"blocked\":%s,\"renderer_failures\":%llu,\"normalizer\":%.3f,\"production_gain\":%d,\"production_music\":%d,\"overboost_percent\":%d,\"stereo_enabled\":%s,\"stereo_active\":%s,\"stereo_width_percent\":%d,\"duck_enabled\":%s,\"ducked\":%s,\"duck_percent\":%d,\"background_mix_percent\":%d,\"spatial_enabled\":%s,\"spatial_active\":%s,\"engine_position\":%d,\"exhaust_position\":%d,\"spatial_listener\":%d,\"cabin_reflections_percent\":%d,\"bass_focus_percent\":%d}",s.production?"true":"false",s.runtime(),s.paused?"true":"false",(s.blocked||s.faulted)?"true":"false",(unsigned long long)s.failures,s.normalizer,s.production_gain,s.production_music,s.overboost,s.stereo_enabled?"true":"false",(s.stereo_enabled&&s.ch==2)?"true":"false",s.stereo_width,s.duck_enabled?"true":"false",s.ducked?"true":"false",s.duck_percent,s.background_mix,s.spatial_enabled?"true":"false",(s.spatial_enabled&&s.stereo_enabled&&s.ch==2)?"true":"false",s.engine_pos,s.exhaust_pos,s.spatial_listener,s.cabin_reflections,s.bass_focus);return b;}
 
 extern "C" const char* vd_motion_status(){static char b[768];const auto t=secs();std::snprintf(b,sizeof b,"{\"raw_speed_kph\":%.2f,\"render_speed_kph\":%.2f,\"gps_speed_kph\":%.2f,\"gps_assist\":%s,\"real_gear\":%d,\"gear_age_ms\":%lld,\"motion_state\":\"%s\",\"ratio_count\":%d,\"interpolation\":%s,\"cal_gearbox\":%s,\"drive_mode\":%d,\"shift_fraction\":%.3f,\"shift_direction\":%d,\"hu_accel_age_ms\":%lld,\"hu_gyro_age_ms\":%lld,\"hu_imu_axis\":%d,\"hu_imu_used\":%s}",s.kph,s.drive_speed(),s.motion.gps_seen?s.motion.gps:-1.,s.gps_fusion&&s.motion.gps_assist(t)?"true":"false",s.gear_known()?s.real_gear:-1,s.real_gear>=0?(long long)std::chrono::duration_cast<std::chrono::milliseconds>(now()-s.gear_at).count():-1LL,s.motion_state(),s.ratio_count,s.interpolate?"true":"false",s.cal_parity?"true":"false",s.drive_mode,s.cal_parity?s.cal_gear.fraction(s.shift_duration):0.,s.cal_parity?s.cal_gear.direction:0,s.hu_imu.accel_at>=0?(long long)((t-s.hu_imu.accel_at)*1000):-1LL,s.hu_imu.gyro_at>=0?(long long)((t-s.hu_imu.gyro_at)*1000):-1LL,s.imu_axis,(s.advanced&&s.armed&&s.imu_used&&std::isfinite(s.imu_forward(t)))?"true":"false");return b;}
 

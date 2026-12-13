@@ -77,8 +77,8 @@ int main(){
  std::puts("PASS: overboost clamp, stereo samples, explicit can-duck and recovery, protected channel, disabled duck");
  // Verify low-amplitude boost quantitatively and mono fallback using deterministic mock audio.
  #ifdef VD_MOCK_RENDERER
- auto level=[](int boost,bool stereo,unsigned channels){
-   vd_reset();vd_set_production(1,1);vd_set_setting(32,0);vd_set_setting(35,boost);vd_set_setting(36,stereo);session(channels);speed();
+ auto level=[](int boost,bool stereo,unsigned channels,int spatial=0,int mix=100){
+   vd_reset();vd_set_production(1,1);vd_set_setting(32,0);vd_set_setting(35,boost);vd_set_setting(36,stereo);vd_set_setting(47,spatial);vd_set_setting(46,mix);session(channels);speed();
    for(unsigned i=1;i<=50;++i)assert(pcm(i));
    auto text=vd_audio_status();auto value=std::strstr(text,"\"motor_rms\":");assert(value);return std::strtod(value+12,nullptr);
  };
@@ -86,6 +86,10 @@ int main(){
  assert(base_level>0&&boost_level/base_level>1.95&&boost_level/base_level<2.05);
  double mono_level=level(100,false,1),mono_width=level(100,true,1);
  assert(std::abs(mono_level-mono_width)<1e-7);assert(state("\"stereo_active\":false"));
+ double mix_level=level(100,false,2,0,55);assert(mix_level/base_level>.53&&mix_level/base_level<.57);
+ double spatial_mono=level(100,true,1,1);assert(std::abs(spatial_mono-mono_level)<1e-7);assert(state("\"spatial_active\":false"));
+ double spatial_level=level(100,true,2,1);assert(spatial_level>0&&state("\"spatial_active\":true"));
+ std::puts("PASS: spatial activation, mono fallback, background mix 55%, boost");
  std::puts("PASS: mock low-amplitude 2x boost and mono fallback");
  #endif
  vd_reset();vd_set_production(1,1);vd_set_setting(40,1);vd_set_setting(41,4);session();speed();assert(pcm(1));assert(std::strstr(vd_motion_status(),"\"cal_gearbox\":true"));assert(std::strstr(vd_motion_status(),"\"drive_mode\":4"));advance(2100);assert(!pcm(2));speed();assert(pcm(3));
