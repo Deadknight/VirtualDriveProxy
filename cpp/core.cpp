@@ -1,0 +1,204 @@
+#include "core.hpp"
+#include "physics.hpp"
+#include "motion.hpp"
+#include <revforge.h>
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <span>
+#include <string>
+#include <vector>
+using Bytes=std::span<const uint8_t>;
+using Clock=std::chrono::steady_clock;
+#ifdef VD_TEST_CLOCK
+static Clock::duration test_offset{};
+extern "C" void vd_test_advance_ms(long long ms){test_offset+=std::chrono::milliseconds(ms);}
+#endif
+static auto now(){
+#ifdef VD_TEST_CLOCK
+ return Clock::now()+test_offset;
+#else
+ return Clock::now();
+#endif
+}
+static double secs(){return std::chrono::duration<double>(now().time_since_epoch()).count();}
+static bool var(Bytes b,size_t& i,uint64_t& v){v=0;for(unsigned s=0;s<64;s+=7){if(i>=b.size())return false;uint8_t x=b[i++];if(s==63 && (x&0xfe))return false;v|=uint64_t(x&127)<<s;if(!(x&128))return true;}return false;}
+struct Field {unsigned n=0,wire=0;uint64_t v=0;Bytes b{};};
+static bool fields(Bytes b,std::vector<Field>& out){size_t i=0;while(i<b.size()){if(out.size()>=4096)return false;uint64_t k=0;if(!var(b,i,k)||!(k>>3)||k>>3>0x1fffffff)return false;Field f{unsigned(k>>3),unsigned(k&7)};uint64_t n=0;switch(f.wire){case 0:if(!var(b,i,f.v))return false;break;case 1:n=8;break;case 2:if(!var(b,i,n))return false;break;case 5:n=4;break;default:return false;}if(f.wire!=0){if(n>b.size()-i)return false;f.b=b.subspan(i,size_t(n));i+=size_t(n);}out.push_back(f);}return true;}
+static uint64_t scalar(const std::vector<Field>& f,unsigned n,uint64_t def=0){for(auto& x:f)if(x.n==n&&x.wire==0)return x.v;return def;}
+struct RfDel{void operator()(revforge_sound* p)const{if(p)revforge_sound_destroy(p);}};
+struct AudioStats {
+ uint64_t rendered=0, unchanged=0, changed_samples=0, invalid=0;
+ double source_peak=0, source_rms=0, delta_peak=0, delta_rms=0, music_rms=0,motor_rms=0,output_rms=0; uint64_t clipped=0;
+};
+struct State {
+ AudioStats audio; bool tone=false; double tone_phase=0;
+ std::string preset="v8_cross_plane", engine_json; int listener=0,volume=80,music=100,coast=12,throttle_test=35,test_kph=36,duration=60; bool combustion=true,test_enabled=false,synthetic=false; double music_smooth=1,redline=6000,boost=0; int configured_rpm=0,configured_gear=0; bool configured_manual=false;
+ std::array<int,10> component_gain{100,100,50,100,0,0,15,0,100,0}; unsigned mask=335; // exhaust, bay, intake, body, hiss, turbo
+ bool production=false,auto_start=true,paused=false,blocked=false,faulted=false,profile_ok=true,normalize=true; int production_music=100,production_gain=40; double normalizer=1; uint64_t failures=0; std::array<uint8_t,16384> scratch{};
+ int overboost=100,stereo_width=65,duck_percent=20; bool stereo_enabled=false,duck_enabled=true,ducked=false;
+ std::array<double,336> stereo_delay{}; size_t stereo_pos=0; double boost_smooth=1,width_smooth=0,duck_smooth=1;
+ void reset_output(){stereo_delay.fill(0);stereo_pos=0;boost_smooth=1;width_smooth=0;duck_smooth=ducked?duck_percent/100.:1.;}
+ double effective_load=0; double idle=850,wheel_radius=.33,final_drive=3.55; int up_percent=85,down_rpm=1450; std::array<double,10> ratios{3.5,2.2,1.55,1.19,.94,.78}; int ratio_count=6; vd::MotionEstimate motion; bool interpolate=true,gps_fusion=true;
+ double drive_speed()const{return synthetic?double(test_kph):interpolate?motion.estimate(secs(),true,gps_fusion):kph;}
+ void apply_mix(){if(!motor)return;std::array<float,10> gates{};for(unsigned i=0;i<10;++i)gates[i]=(mask&(1u<<i))?component_gain[i]/100.f:0.f;revforge_sound_set_virtualdrive_mix(motor.get(),gates.data());revforge_sound_set_listener(motor.get(),listener);revforge_sound_set_volume(motor.get(),volume/100.f);}
+
+
+ vd::Profile profile; vd::Physics physics; vd::GradeWindow grades; bool advanced=false,got_location=false; double lat=0,lon=0,loc_at=0;
+ void location(const std::vector<Field>& ss){auto gs=scalar(ss,6,UINT64_MAX),ga=scalar(ss,4,UINT64_MAX);if(gs<=100000&&ga>0&&ga<=20000)motion.observe_gps(gs*.0036,secs());else motion.gps_seen=false;auto a=scalar(ss,2,UINT64_MAX),b=scalar(ss,3,UINT64_MAX),z=scalar(ss,5,UINT64_MAX),accuracy=scalar(ss,4,UINT64_MAX);if(a==UINT64_MAX||b==UINT64_MAX||z==UINT64_MAX||accuracy==0||accuracy>20000){grades.reset();got_location=false;return;}double la=int32_t(a)/1e7,lo=int32_t(b)/1e7,alt=int32_t(z)/100.,t=secs();if(std::abs(la)>90||std::abs(lo)>180||alt< -500||alt>9000){grades.reset();got_location=false;return;}double dist=0;if(got_location){constexpr double r=3.141592653589793/180;double x=(la-lat)*r,y=(lo-lon)*r;double h=std::pow(std::sin(x/2),2)+std::cos(lat*r)*std::cos(la*r)*std::pow(std::sin(y/2),2);dist=6371000*2*std::asin(std::sqrt(std::clamp(h,0.,1.)));if(t-loc_at>12||dist>100){grades.reset();got_location=false;dist=0;}else if(dist<4)return;}grades.add(dist,alt,t);lat=la;lon=lo;loc_at=t;got_location=true;}
+ bool bench=false,armed=false,setup=false,started=false,focus=false,discovery_valid=false; int gain=18,media=-1,sensor=-1; unsigned rate=0,ch=0; std::array<bool,256> protected_ch{}; Clock::time_point arm_until{},speed_at{},hold_until{}; double kph=0,prev_kph=0,load=.12,acc=0,rpm=850,ts=0,gain_smooth=0; int gear=1; bool manual=false; int gear_source=0,rpm_source=0,real_gear=-1; double real_rpm=-1; Clock::time_point gear_at{},rpm_at{},shift_at{}; bool got_speed=false; uint64_t pts=0,observed=0,mixed=0,skipped=0; bool got_pts=false; const char* reason="not armed"; std::unique_ptr<revforge_sound,RfDel> motor; std::array<float,480> mono{};
+ void stop(const char* why){reset_output();armed=false;tone=false;synthetic=false;hold_until={};reason=why;motor.reset();gain_smooth=0;music_smooth=1;normalizer=1;ts=0;physics.reset();}
+ void suspend(const char* why){reset_output();if(!production){stop(why);return;}armed=false;tone=false;synthetic=false;hold_until={};reason=why;gain_smooth=0;music_smooth=1;normalizer=1;physics.reset();}
+ void reset_session(){ducked=false;stop("new session");blocked=false;faulted=false;media=sensor=-1;rate=ch=0;setup=started=focus=got_speed=got_pts=discovery_valid=false;protected_ch.fill(false);grades.reset();got_location=false;motion.reset();kph=prev_kph=acc=0;load=.12;gear=1;rpm=850;manual=configured_manual;gear_source=configured_gear;rpm_source=configured_rpm;real_gear=-1;real_rpm=-1;gear_at=rpm_at=shift_at={};}
+ bool fresh(){return got_speed && now()-speed_at<std::chrono::seconds(2);}
+ bool gear_known()const{return !synthetic&&real_gear>=0&&!(real_gear==101&&kph>=3.);}
+ const char* motion_state()const{if(!got_speed||now()-speed_at>=std::chrono::seconds(2))return "unknown";if(gear_known()&&real_gear==101)return "park";if(gear_known()&&real_gear==0)return "neutral";if(gear_known()&&real_gear==102)return "reverse";return kph<.5?"stationary":"moving";}
+ bool valid_speed(){return production?fresh():((bench&&synthetic) || fresh() || (bench && got_speed && now()<hold_until));}
+ void expire(){if(armed && !production && now()>=arm_until)stop("bench lease expired");if(armed && !valid_speed())suspend("speed stale");}
+ bool ready()const{return production&&profile_ok&&!paused&&!blocked&&!faulted&&discovery_valid&&media>=0&&setup&&started&&focus&&!ducked;}
+ bool prepare(){if(motor)return true;revforge_error err{};motor.reset(engine_json.empty()?revforge_sound_create(preset.c_str(),rate,&err):revforge_sound_create_json(engine_json.data(),engine_json.size(),rate,&err));if(!motor){++failures;blocked=faulted=production;stop("Revforge init failed; check preset settings");return false;}apply_mix();return true;}
+ void protect(const char* why){if(production){blocked=true;focus=false;ducked=false;}suspend(why);}
+ void renderer_fault(const char* why){++failures;if(production){blocked=faulted=true;focus=false;ducked=false;}stop(why);}
+ void auto_arm(){if(!armed&&ready()&&fresh()){if(!physics.seen)physics.observe(kph/3.6,secs());if(!prepare())return;audio={};synthetic=tone=false;armed=true;reason="production playing";}}
+ const char* runtime()const{if(!production)return "bench";if(paused)return "paused";if(blocked||faulted||!profile_ok)return "safe-bypass";if(armed)return "playing";if(!discovery_valid)return "waiting-session";if(!setup||!started||!focus)return "waiting-media";return "waiting-speed";}
+ void discovery(Bytes b){reset_session();std::vector<Field> root;if(!fields(b,root))return;unsigned count=0,sensor_count=0;for(auto& f:root){if(f.n!=1||f.wire!=2)continue;std::vector<Field> service;if(!fields(f.b,service))return;auto id=scalar(service,1,256);if(id==0||id>255)continue;for(auto& g:service){if(g.wire!=2)continue;if(g.n==2){sensor=int(id);++sensor_count;}if(g.n==10)protected_ch[id]=true;if(g.n!=3)continue;std::vector<Field> sink;if(!fields(g.b,sink))return;auto kind=scalar(sink,2);if(kind==1||kind==2||kind==4)protected_ch[id]=true;if(kind!=3)continue;++count;if(scalar(sink,1,1)!=1)continue;unsigned formats=0;unsigned sr=0,channels=0;for(auto& h:sink){if(h.n!=3||h.wire!=2)continue;++formats;std::vector<Field> fmt;if(!fields(h.b,fmt))return;auto r=scalar(fmt,1),bits=scalar(fmt,2),c=scalar(fmt,3);if((r==44100||r==48000)&&bits==16&&(c==1||c==2)){sr=unsigned(r);channels=unsigned(c);}}
+ if(formats==1&&sr&&channels){media=int(id);rate=sr;ch=channels;}
+ }}if(count!=1||media<0||protected_ch[media]){media=-1;rate=ch=0;}if(sensor_count!=1)sensor=-1;discovery_valid=true;reason=media>=0?"media discovered; waiting setup/start":"unsupported/ambiguous media";}
+ void speed(Bytes b){std::vector<Field> fs;if(!fields(b,fs))return;for(auto& f:fs){if(f.wire!=2||(f.n!=1&&f.n!=3&&f.n!=4&&f.n!=8))continue;std::vector<Field> ss;if(!fields(f.b,ss))continue;if(f.n==1){location(ss);continue;}auto v=scalar(ss,1,UINT64_MAX);if(f.n==4){if(v<=20000000){real_rpm=double(v)/1000.;rpm_at=now();}continue;}if(f.n==8){if(v<=10||(v>=100&&v<=102)){real_gear=(v==101&&got_speed&&kph>=3.)?-1:int(v);gear_at=now();}else real_gear=-1;continue;}if(v==UINT64_MAX||(v>UINT32_MAX&&v<0xffffffff80000000ULL))continue;int32_t signed_speed=int32_t(v);if(signed_speed< -100000||signed_speed>100000)continue;double next=std::abs(double(signed_speed))*.0036;auto t=now();double dt=std::chrono::duration<double>(t-speed_at).count();if(got_speed&&dt>=.04&&dt<=2.0)acc=std::clamp((next-kph)/3.6/dt,-6.,6.);else acc=0;prev_kph=kph;kph=next;speed_at=t;got_speed=true;if(real_gear==101&&next>=3.)real_gear=-1;motion.observe(next,secs());physics.observe(next/3.6,secs());}}
+ void render_mix(uint8_t* pcm,size_t n){
+  double sum=0,peak=0,motor_sum=0;size_t count=0;
+  const double output_smooth=1.-std::exp(-1./(rate*.020));
+  const size_t delay_len=std::max<size_t>(1,std::min(stereo_delay.size(),size_t(rate*7/1000)));
+  if(!tone&&!prepare())return;
+  const double speed=gear_source!=0&&gear_known()&&real_gear==101?0.:drive_speed();const double wrpm=speed/3.6/(2*3.141592653589793*wheel_radius)*60.;
+  auto wheel_rpm=[&](int g){return wrpm*ratios[g-1]*final_drive;};
+  bool actual_gear_fresh=gear_known();
+  bool forced_gear=(gear_source==1||(gear_source==2&&!manual))&&actual_gear_fresh&&real_gear>=1&&real_gear<=ratio_count;
+  if(forced_gear)gear=real_gear;else if(!manual){while(gear<ratio_count&&wheel_rpm(gear)>redline*up_percent/100.)++gear;while(gear>1&&wheel_rpm(gear)<std::min(double(down_rpm),redline*.4)&&wheel_rpm(gear-1)<redline*(up_percent-8)/100.)--gear;}
+  bool parked=gear_source!=0&&actual_gear_fresh&&(real_gear==0||real_gear==101);
+  if(parked||(gear_source!=0&&actual_gear_fresh&&real_gear==102))gear=1;
+  // Legacy load is retained when the experimental advanced physics option is disabled.
+  const double minrpm=std::min(idle,redline);double target=parked?minrpm:std::clamp(wheel_rpm(gear),minrpm,redline);if(!synthetic&&rpm_source==1&&real_rpm>=0&&now()-rpm_at<std::chrono::seconds(2))target=std::clamp(real_rpm,minrpm,redline);double floor=combustion?coast/100.:0.;double target_load=std::clamp(floor+std::max(0.,acc)*.13+.13*(speed/130.)*(speed/130.),floor,.95);
+  for(size_t off=0;off<n;){unsigned frames=unsigned(std::min<size_t>(mono.size(),n-off));double dt=double(frames)/rate;rpm+=(target-rpm)*std::min(1.,dt*(interpolate&&!synthetic?22:8));if(synthetic){load+=(throttle_test/100.-load)*std::min(1.,dt*5);}else if(advanced){auto r=physics.step(profile,speed/3.6,secs(),dt,grades.grade(secs()));load=parked?0:r.pedal;}else load+=((parked?0.:target_load)-load)*std::min(1.,dt*5);ts+=dt;
+   revforge_sound_input in{};in.size=sizeof(in);in.time_s=ts;in.rpm=float(rpm);effective_load=combustion?std::max(floor,load):load;in.load=float(effective_load);in.throttle=float(combustion?std::max(.04,load):load);in.boost=float(boost*std::clamp(load,0.,1.));in.gear=gear;in.clutch=1;in.speed_ms=float(speed/3.6);
+   std::fill(mono.begin(),mono.begin()+frames,0.f);
+   if(tone){for(unsigned j=0;j<frames;++j){mono[j]=float(.65*std::sin(tone_phase));tone_phase+=2*3.141592653589793*440/rate;if(tone_phase>=2*3.141592653589793)tone_phase-=2*3.141592653589793;}}
+   else{if(revforge_sound_set_input(motor.get(),&in)!=REVFORGE_OK){renderer_fault("Revforge input failed");return;}revforge_sound_render(motor.get(),mono.data(),nullptr,frames);}
+   if(production){double energy=0;for(unsigned j=0;j<frames;++j){if(!std::isfinite(mono[j])){++audio.invalid;renderer_fault("nonfinite renderer output");return;}double x=std::clamp(double(mono[j]),-1.,1.);energy+=x*x;}double rms=std::sqrt(energy/frames);double goal=normalize&&rms>.015?std::clamp(.18/rms,.4,3.):1.;normalizer+=(goal-normalizer)*std::min(1.,dt*2.);}
+   for(unsigned j=0;j<frames;++j){gain_smooth+=((tone?std::min(gain,25):production?production_gain:gain)/100.0-gain_smooth)*.0015;music_smooth+=((tone?100:production?production_music:music)/100.0-music_smooth)*.0015;if(!std::isfinite(mono[j]))++audio.invalid;double x=std::isfinite(mono[j])?std::clamp(double(mono[j]),-1.,1.):0.;sum+=x*x;peak=std::max(peak,std::abs(x));++count;double mid=production?x*gain_smooth*normalizer:x*gain_smooth;
+ boost_smooth+=((tone?1.:overboost/100.)-boost_smooth)*output_smooth;
+ width_smooth+=((!tone&&stereo_enabled&&ch==2?stereo_width/100.:0.)-width_smooth)*output_smooth;
+ duck_smooth+=((!tone&&ducked?duck_percent/100.:1.)-duck_smooth)*output_smooth;
+ if(tone){boost_smooth=duck_smooth=1.;width_smooth=0.;}
+ const double delayed=stereo_delay[stereo_pos];stereo_delay[stereo_pos]=mid;stereo_pos=(stereo_pos+1)%delay_len;
+ const double side=.22*width_smooth*(mid-delayed);
+ double left=(mid+side)*boost_smooth*duck_smooth,right=(mid-side)*boost_smooth*duck_smooth;
+ const double maximum=std::max(std::abs(left),std::abs(right));
+ // Preserve original production cap, except opt-in boost/stereo uses a smooth shared knee.
+ const bool enhanced=!tone&&(overboost>100||boost_smooth>1.000001||width_smooth>0.000001);
+ if(enhanced&&maximum>.65){const double scale=(.65+.30*std::tanh((maximum-.65)/.30))/maximum;left*=scale;right*=scale;}
+ else if(production){left=std::clamp(left,-.75,.75);right=std::clamp(right,-.75,.75);}
+ int motor_sample=int(left*32767),right_sample=int(right*32767);
+ motor_sum+=(std::pow(double(motor_sample)/32768.,2)+std::pow(double(right_sample)/32768.,2))*.5;for(unsigned c=0;c<ch;++c){auto* p=pcm+((off+j)*ch+c)*2;int v=int(p[0])+(int(p[1])<<8);if(v>=32768)v-=65536;int music_sample=int(v*music_smooth);int overlay=c==0?motor_sample:right_sample;
+ if(production||enhanced){ // Soft-knee limits only the overlay; never clips or compresses original music.
+  double room=overlay>=0?32767.-music_sample:32768.+music_sample;double mag=std::abs(double(overlay));double knee=room*.75;
+  if(mag>knee){double tail=room-knee;mag=tail>0?knee+tail*std::tanh((mag-knee)/tail):0;overlay=int(std::copysign(mag,double(overlay)));}
+ }int before_clip=music_sample+overlay;audio.clipped+=before_clip< -32768||before_clip>32767;int y=std::clamp(before_clip,-32768,32767);auto u=uint16_t(y);p[0]=uint8_t(u);p[1]=uint8_t(u>>8);}}
+   off+=frames;
+  }
+  audio.source_peak=peak;audio.source_rms=count?std::sqrt(sum/count):0;audio.motor_rms=count?std::sqrt(motor_sum/count):0;
+ }
+};
+static State s;
+extern "C" int vd_set_profile(double m,double p,double z,double cd,double rr,double e,int abc,double a,double b,double c){vd::Profile v{m,p,z,cd,rr,e,a,b,c,abc!=0};if(!v.valid())return 0;s.stop("vehicle profile changed");s.profile=v;return 1;}
+extern "C" void vd_set_advanced(int on){if(s.advanced!=(on!=0)){s.stop("physics mode changed");s.advanced=on!=0;}}
+extern "C" void vd_reset(){s=State{};}
+extern "C" void vd_set_bench(int enabled){s.bench=enabled!=0;if(!s.bench&&!s.production)s.stop("bench disabled");}
+extern "C" void vd_set_production(int enabled,int automatic){bool on=enabled!=0;if(s.production!=on||s.auto_start!=(automatic!=0)){s.stop("runtime mode changed");s.production=on;s.auto_start=automatic!=0;s.paused=!s.auto_start;s.blocked=false;s.faulted=false;s.focus=false;s.ducked=false;s.setup=false;s.started=false;s.discovery_valid=false;}}
+extern "C" void vd_set_profile_valid(int ok){s.profile_ok=ok!=0;if(!s.profile_ok)s.protect("invalid vehicle profile");}
+extern "C" int vd_resume(){if(!s.production)return 0;s.paused=false;return 1;}
+extern "C" int vd_arm(){s.expire();if(s.production||!s.bench||!s.discovery_valid||s.media<0||!s.started||!s.focus||(!s.test_enabled&&!s.valid_speed())){s.reason="arm denied: require bench, PCM start, media focus, fresh speed";return 0;}s.synthetic=s.test_enabled;if(!s.physics.seen&&!s.synthetic)s.physics.observe(s.kph/3.6,secs());s.audio={};s.tone=false;s.tone_phase=0;s.armed=true;s.arm_until=now()+std::chrono::seconds(s.duration);s.reason=s.synthetic?"armed (synthetic DHU bench only)":"armed (bench, 60 s max)";return 1;}
+extern "C" int vd_arm_tone(){if(!vd_arm())return 0;s.tone=true;s.motor.reset();s.gain_smooth=0;s.arm_until=now()+std::chrono::seconds(std::min(5,s.duration));s.reason="armed (440 Hz tone, 5 s max)";return 1;}
+extern "C" int vd_hold(){if(s.production||!s.bench||!s.got_speed||now()-s.speed_at>std::chrono::seconds(10))return 0;s.hold_until=now()+std::chrono::seconds(60);return 1;}
+extern "C" void vd_stop(){if(s.production)s.paused=true;s.stop("manual stop");}
+extern "C" void vd_set_gain(int p){s.gain=std::clamp(p,0,100);}
+extern "C" void vd_set_setting(int id,int v){
+ switch(id){
+ case 0:s.listener=std::clamp(v,0,6);s.apply_mix();break;
+ case 1:s.volume=std::clamp(v,0,100);s.apply_mix();break;
+ case 2:s.music=std::clamp(v,0,100);break;
+ case 3:s.coast=std::clamp(v,0,30);break;
+ case 4:s.combustion=v!=0;break;
+ case 5:if(s.test_enabled!=(v!=0)){s.stop("test speed mode changed");s.test_enabled=v!=0;}break;
+ case 6:if(s.test_kph!=std::clamp(v,0,160)){s.stop("test speed changed");s.test_kph=std::clamp(v,0,160);}break;
+ case 7:s.throttle_test=std::clamp(v,0,100);break;
+ case 8:if(s.duration!=std::clamp(v,1,60)){s.stop("bench duration changed");s.duration=std::clamp(v,1,60);}break;
+ case 9:s.mask=unsigned(v)&1023;s.apply_mix();break;
+ case 10:s.configured_manual=v!=0;s.manual=s.configured_manual;break;
+ case 11:s.configured_rpm=std::clamp(v,0,1);s.rpm_source=s.configured_rpm;break;
+ case 12:s.configured_gear=std::clamp(v,0,2);s.gear_source=s.configured_gear;break;
+ case 13:s.idle=std::clamp(v,500,2500);break;
+ case 14:s.wheel_radius=std::clamp(v,200,500)/1000.;break;
+ case 15:s.final_drive=std::clamp(v,100,800)/100.;break;
+ case 16:s.up_percent=std::clamp(v,55,95);break;
+ case 17:s.down_rpm=std::clamp(v,600,2500);break;
+ case 30:s.production_gain=std::clamp(v,0,65);break;
+ case 31:s.production_music=std::clamp(v,60,100);break;
+ case 32:s.normalize=v!=0;break;
+ case 33:s.interpolate=v!=0;break;
+ case 34:s.gps_fusion=v!=0;break;
+ case 35:s.overboost=std::clamp(v,100,200);break;
+ case 36:s.stereo_enabled=v!=0;break;
+ case 37:s.stereo_width=std::clamp(v,0,100);break;
+ case 38:s.duck_enabled=v!=0;if(!s.duck_enabled&&s.ducked){s.ducked=false;s.focus=false;s.suspend("duck disabled; waiting focus");}break;
+ case 39:s.duck_percent=std::clamp(v,0,40);break;
+ default:if(id>=20&&id<30){s.component_gain[id-20]=std::clamp(v,0,100);s.apply_mix();}break;
+ }}
+extern "C" void vd_set_ratios_n(const double* v,size_t n){if(!v||n<2||n>10)return;for(size_t i=0;i<n;++i)if(!std::isfinite(v[i])||v[i]<.25||v[i]>6||(i&&v[i]>=v[i-1]))return;std::copy(v,v+n,s.ratios.begin());s.ratio_count=int(n);s.gear=std::clamp(s.gear,1,s.ratio_count);}
+extern "C" void vd_set_ratios(const double* v){vd_set_ratios_n(v,6);}
+extern "C" void vd_set_engine(const char* id,const char* raw,size_t len,double redline,double boost){
+ if(!id||!std::isfinite(redline)||!std::isfinite(boost)||len>65536)return;
+ std::string next=id,custom=raw?std::string(raw,len):std::string{};
+ if(next!=s.preset||custom!=s.engine_json||redline!=s.redline||boost!=s.boost){s.stop("engine configuration changed");s.preset=std::move(next);s.engine_json=std::move(custom);s.redline=std::clamp(redline,1500.,22000.);s.boost=std::clamp(boost,0.,4.);}
+}
+extern "C" void vd_set_manual(int enabled){s.manual=enabled!=0;}
+extern "C" void vd_set_sources(int rpm,int gear){s.rpm_source=std::clamp(rpm,0,1);s.gear_source=std::clamp(gear,0,2);}
+extern "C" int vd_manual_active(){s.expire();return s.armed&&!s.synthetic&&s.manual&&s.valid_speed()&&s.gear_source!=1&&!(s.gear_source==2&&s.gear_known()&&(s.real_gear==0||s.real_gear==101||s.real_gear==102));}
+extern "C" int vd_shift(int delta){if(!vd_manual_active()||(delta!=1&&delta!=-1))return 0;auto t=now();if(s.shift_at!=Clock::time_point{}&&t-s.shift_at<std::chrono::milliseconds(280))return 0;int next=s.gear+delta;if(next<1||next>s.ratio_count)return 0;double rpm=s.kph/3.6/(2*3.141592653589793*s.wheel_radius)*60.*s.ratios[next-1]*s.final_drive;if(delta<0&&rpm>s.redline)return 0;s.gear=next;s.shift_at=t;return 1;}
+extern "C" int vd_packet(int hu,unsigned channel,unsigned flags,unsigned id,unsigned char* data,size_t size){
+ s.expire();if(!hu||channel>255||!data||size<2)return 0;
+ // Hook sees both endpoint legs. Only the HU leg, complete messages, and unambiguous negotiated sink are considered.
+ if((flags&3)!=3){if(int(channel)==s.media||channel==0||s.protected_ch[channel])s.protect("fragmented relevant frame; fail closed");if(channel==0)s.reset_session();++s.skipped;return 0;}
+ if(unsigned((data[0]<<8)|data[1])!=id)return 0;Bytes body(data+2,size-2);
+ if(channel==0){if(id==1||id==2||id==5||id==15||id==16){s.reset_session();return 0;}if(id==6){if(size<=65536)s.discovery(body);else s.reset_session();return 0;}if(id==26){s.reset_session();return 0;}if(id==17||id==24){s.protect("voice/call event");return 0;}if(id==19){std::vector<Field> fs;auto state=fields(body,fs)?scalar(fs,1):0;if(state==4&&s.production&&s.duck_enabled&&s.focus&&s.armed&&!s.blocked&&!s.faulted){s.ducked=true;s.duck_smooth=s.duck_percent/100.;s.reason="production ducked";}
+ else{s.ducked=false;s.focus=(state==1||state==6);if(!s.focus)s.suspend("non-media audio focus");else if(s.production){s.blocked=false;if(s.armed)s.reason="production playing";}}}return 0;}
+ if(!s.discovery_valid)return 0;
+ if(int(channel)==s.sensor && id==32772){std::vector<Field> fs;if(fields(body,fs)){auto type=scalar(fs,1);if(type==8)s.real_gear=-1;if(type==3){s.got_speed=false;s.motion.reset();s.suspend("speed sensor error");}if(type==1)s.motion.gps_seen=false;}return 0;}
+ if(int(channel)==s.sensor && id==32771){if(size<=65536)s.speed(body);return 0;}
+ if(s.protected_ch[channel]&&(id==0||id==32769)){s.protect("guidance/system/telephony/phone event");return 0;}
+ if(int(channel)!=s.media)return 0;
+ if(id==32768){std::vector<Field> fs;s.setup=fields(body,fs)&&scalar(fs,1)==1;s.started=false;s.got_pts=false;s.stop("new media setup");if(s.production&&s.setup&&s.profile_ok&&!s.paused&&!s.blocked&&!s.faulted)s.prepare();return 0;}
+ if(id==32769){std::vector<Field> fs;s.started=s.setup&&fields(body,fs)&&scalar(fs,2,UINT64_MAX)==0;s.got_pts=false;if(s.production){s.armed=false;s.reason="new media start";s.gain_smooth=0;s.music_smooth=1;}else s.stop("new media start");return 0;}
+ if(id==32770){s.started=false;s.stop("media stopped");return 0;}
+ if(id!=0)return 0;++s.observed;
+ if((flags&4)||!s.started||!s.focus||!s.rate||!s.ch||size<=10||size>16384||(size-10)%(2*s.ch)){++s.skipped;return 0;}
+ if(s.production)s.auto_arm();if(!s.armed){++s.skipped;return 0;}
+ uint64_t pts=0;for(int i=2;i<10;++i)pts=(pts<<8)|data[i];if(s.got_pts&&pts<=s.pts){s.protect("non-increasing PTS");return 0;}s.got_pts=true;s.pts=pts;
+ // A scratch copy means renderer failure cannot partially alter the packet.
+ std::span<uint8_t> tmp(s.scratch.data(),size-10);std::memcpy(tmp.data(),data+10,tmp.size());s.render_mix(tmp.data(),tmp.size()/(2*s.ch));if(!s.armed)return 0;++s.audio.rendered;
+ double delta_sum=0,music_sum=0,output_sum=0,delta_peak=0;uint64_t changed=0;
+ for(size_t i=0;i<tmp.size();i+=2){auto sample=[](const uint8_t* p){int v=int(p[0])+(int(p[1])<<8);return v>=32768?v-65536:v;};int a=sample(data+10+i),b=sample(tmp.data()+i);double d=double(b-a)/32768.,m=double(a)/32768.;delta_sum+=d*d;music_sum+=m*m;output_sum+=std::pow(double(b)/32768.,2);delta_peak=std::max(delta_peak,std::abs(d));changed+=a!=b;}
+ const auto count=tmp.size()/2;s.audio.delta_peak=delta_peak;s.audio.delta_rms=std::sqrt(delta_sum/count);s.audio.music_rms=std::sqrt(music_sum/count);s.audio.output_rms=std::sqrt(output_sum/count);s.audio.changed_samples+=changed;
+ if(!changed){++s.audio.unchanged;return 0;}std::memcpy(data+10,tmp.data(),tmp.size());++s.mixed;return 1;
+}
+extern "C" const char* vd_status(){s.expire();static char b[1200];std::snprintf(b,sizeof b,"{\"mode\":\"revforge-bench\",\"bench_enabled\":%s,\"armed\":%s,\"media_channel\":%d,\"sensor_channel\":%d,\"rate\":%u,\"channels\":%u,\"started\":%s,\"focus\":%s,\"speed_fresh\":%s,\"bench_hold\":%s,\"speed_kph\":%.1f,\"rpm\":%.0f,\"gear\":%d,\"gain\":%d,\"observed\":%llu,\"mixed\":%llu,\"skipped\":%llu,\"manual\":%s,\"rpm_source\":%d,\"gear_source\":%d,\"advanced_physics\":%s,\"throttle\":%.4f,\"acceleration\":%.3f,\"grade\":%.4f,\"traction_force_n\":%.2f,\"traction_power_kw\":%.2f,\"braking\":%.4f,\"reason\":\"%s\"}",s.bench?"true":"false",s.armed?"true":"false",s.media,s.sensor,s.rate,s.ch,s.started?"true":"false",s.focus?"true":"false",s.fresh()?"true":"false",(s.bench&&now()<s.hold_until)?"true":"false",s.kph,s.rpm,s.gear,s.gain,(unsigned long long)s.observed,(unsigned long long)s.mixed,(unsigned long long)s.skipped,s.manual?"true":"false",s.rpm_source,s.gear_source,s.advanced?"true":"false",s.physics.result.pedal,s.physics.result.acc,s.physics.result.grade,s.physics.result.force,s.physics.result.kw,s.physics.result.braking,s.reason);return b;}
+
+extern "C" const char* vd_audio_status(){static char b[1400];const auto& a=s.audio;std::snprintf(b,sizeof b,"{\"tone\":%s,\"rendered\":%llu,\"unchanged\":%llu,\"changed_samples\":%llu,\"nonfinite_samples\":%llu,\"source_peak\":%.8f,\"source_rms\":%.8f,\"delta_peak\":%.8f,\"delta_rms\":%.8f,\"music_rms\":%.8f,\"motor_rms\":%.8f,\"output_rms\":%.8f,\"clipped_samples\":%llu,\"effective_load\":%.5f,\"preset\":\"%s\",\"listener\":%d,\"music_percent\":%d,\"motor_volume\":%d,\"component_mask\":%u,\"test_speed_enabled\":%s,\"synthetic_active\":%s,\"effective_speed_kph\":%.1f,\"test_throttle_percent\":%d,\"bench_duration_sec\":%d}",s.tone?"true":"false",(unsigned long long)a.rendered,(unsigned long long)a.unchanged,(unsigned long long)a.changed_samples,(unsigned long long)a.invalid,a.source_peak,a.source_rms,a.delta_peak,a.delta_rms,a.music_rms,a.motor_rms,a.output_rms,(unsigned long long)a.clipped,s.effective_load,s.preset.c_str(),s.listener,s.music,s.volume,s.mask,s.test_enabled?"true":"false",s.synthetic?"true":"false",s.drive_speed(),s.throttle_test,s.duration);return b;}
+
+extern "C" const char* vd_runtime_status(){static char b[512];std::snprintf(b,sizeof b,"{\"production\":%s,\"state\":\"%s\",\"paused\":%s,\"blocked\":%s,\"renderer_failures\":%llu,\"normalizer\":%.3f,\"production_gain\":%d,\"production_music\":%d,\"overboost_percent\":%d,\"stereo_enabled\":%s,\"stereo_active\":%s,\"stereo_width_percent\":%d,\"duck_enabled\":%s,\"ducked\":%s,\"duck_percent\":%d}",s.production?"true":"false",s.runtime(),s.paused?"true":"false",(s.blocked||s.faulted)?"true":"false",(unsigned long long)s.failures,s.normalizer,s.production_gain,s.production_music,s.overboost,s.stereo_enabled?"true":"false",(s.stereo_enabled&&s.ch==2)?"true":"false",s.stereo_width,s.duck_enabled?"true":"false",s.ducked?"true":"false",s.duck_percent);return b;}
+
+extern "C" const char* vd_motion_status(){static char b[512];const auto t=secs();std::snprintf(b,sizeof b,"{\"raw_speed_kph\":%.2f,\"render_speed_kph\":%.2f,\"gps_speed_kph\":%.2f,\"gps_assist\":%s,\"real_gear\":%d,\"gear_age_ms\":%lld,\"motion_state\":\"%s\",\"ratio_count\":%d,\"interpolation\":%s}",s.kph,s.drive_speed(),s.motion.gps_seen?s.motion.gps:-1.,s.gps_fusion&&s.motion.gps_assist(t)?"true":"false",s.gear_known()?s.real_gear:-1,s.real_gear>=0?(long long)std::chrono::duration_cast<std::chrono::milliseconds>(now()-s.gear_at).count():-1LL,s.motion_state(),s.ratio_count,s.interpolate?"true":"false");return b;}

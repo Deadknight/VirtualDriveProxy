@@ -1,0 +1,148 @@
+package com.virtualdrive.proxy.controller;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.text.InputType;
+import android.view.View;
+import android.widget.*;
+import java.util.ArrayDeque;
+import java.util.Locale;
+import java.util.concurrent.TimeUnit;
+import okhttp3.*;
+import org.json.JSONObject;
+
+public class MainActivity extends Activity {
+    static final int BG=0xff101820, PANEL=0xff1b2934, FG=0xffe5eef2, MUTED=0xffa1bac7, ACCENT=0xff59dac4, WARN=0xffffbd82;
+    String queuedShift=null; long queuedShiftAt=0;
+    boolean manual=false,hid=false,steering=false; int rpmSource=0,gearSource=0;
+    Button manualBtn,upBtn,downBtn,rpmBtn,gearBtn,learnUp,learnDown,steerBtn,discoverBtn; TextView vehicleInfo;
+    @Override public boolean dispatchKeyEvent(android.view.KeyEvent e){
+        int code=e.getKeyCode(); int delta=code==android.view.KeyEvent.KEYCODE_F9?1:code==android.view.KeyEvent.KEYCODE_F10?-1:0;
+        android.view.InputDevice dev=e.getDevice();
+        if(hid&&delta!=0&&dev!=null&&!dev.isVirtual()&&e.isFromSource(android.view.InputDevice.SOURCE_KEYBOARD)&&!(getCurrentFocus() instanceof EditText)&&foreground&&manual&&armed&&gearSource!=1){
+            if(e.getAction()==android.view.KeyEvent.ACTION_DOWN&&e.getRepeatCount()==0){String cmd=delta==1?"shift:up":"shift:down";if(pending.isEmpty())send(cmd);else{queuedShift=cmd;queuedShiftAt=SystemClock.elapsedRealtime();}}return true;
+        }return super.dispatchKeyEvent(e);
+    }
+    static final String TOPIC="virtualdrive.control";
+    final Handler ui=new Handler(Looper.getMainLooper());
+    final OkHttpClient client=new OkHttpClient.Builder().connectTimeout(5,TimeUnit.SECONDS).pingInterval(15,TimeUnit.SECONDS).retryOnConnectionFailure(false).followRedirects(false).followSslRedirects(false).build();
+    final ArrayDeque<String> pending=new ArrayDeque<>();
+    WebSocket socket; ReverseLink broker; Button auto;  boolean connected=false, foreground=false, hookReady=false, renderer=false, bench=false, armed=false, mediaReady=false, speedFresh=false, hold=false, dragging=false;
+    long waitingSince=0, lastStatus=0; int generation=0;
+    EditText pairing; EditText endpoint; TextView link, speed, rpm, gear, mode, details, counts, reason, gainLabel, raw, notice; Button connect, refresh, holdBtn, arm, stop, apply; SeekBar gain;
+    final Runnable tick=new Runnable(){public void run(){
+        if(!foreground)return;
+        long t=SystemClock.elapsedRealtime();
+        if(hasTransport() && ((!connected && broker==null && t-waitingSince>8000) || (!pending.isEmpty() && t-waitingSince>5000))) {
+            disconnect("Response timeout. Motor state unknown; reconnect and STOP if needed.");
+        } else if(connected && pending.isEmpty() && queuedShift!=null){String cmd=queuedShift;queuedShift=null;if(t-queuedShiftAt<=400&&manual&&armed&&gearSource!=1)send(cmd);}
+        else if(connected && pending.isEmpty() && t-lastStatus>=2000) send("status");
+        ui.postDelayed(this,100);
+    }};
+    int dp(float n){return (int)(n*getResources().getDisplayMetrics().density+.5f);}
+    TextView text(String t,int sp,int color){TextView v=new TextView(this);v.setText(t);v.setTextSize(sp);v.setTextColor(color);return v;}
+    LinearLayout col(){LinearLayout l=new LinearLayout(this);l.setOrientation(LinearLayout.VERTICAL);return l;}
+    LinearLayout row(){LinearLayout l=new LinearLayout(this);l.setOrientation(LinearLayout.HORIZONTAL);return l;}
+    GradientDrawable bg(int color,int radius){GradientDrawable d=new GradientDrawable();d.setColor(color);d.setCornerRadius(dp(radius));return d;}
+    LinearLayout section(LinearLayout parent,String title){LinearLayout l=col();l.setPadding(dp(16),dp(14),dp(16),dp(14));l.setBackground(bg(PANEL,16));LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,-2);lp.topMargin=dp(12);parent.addView(l,lp);if(!title.isEmpty()){TextView v=text(title,16,FG);v.setTypeface(null,Typeface.BOLD);l.addView(v);}return l;}
+    Button button(String s,Runnable r){Button b=new Button(this);b.setText(s);b.setAllCaps(false);b.setOnClickListener(v->r.run());return b;}
+    void equal(LinearLayout row,View child){row.addView(child,new LinearLayout.LayoutParams(0,-2,1));}
+    TextView metric(LinearLayout row,String title,String unit){LinearLayout c=col();equal(row,c);c.addView(text(title,12,MUTED));TextView v=text("—",28,FG);v.setTypeface(null,Typeface.BOLD);c.addView(v);c.addView(text(unit,12,MUTED));return v;}
+    @Override public void onCreate(Bundle b){super.onCreate(b);
+        ScrollView scroll=new ScrollView(this);scroll.setFillViewport(true);scroll.setBackgroundColor(BG);
+        LinearLayout root=col();root.setPadding(dp(18),dp(18),dp(18),dp(24));scroll.addView(root);setContentView(scroll);
+        scroll.setOnApplyWindowInsetsListener((v,in)->{v.setPadding(in.getSystemWindowInsetLeft(),in.getSystemWindowInsetTop(),in.getSystemWindowInsetRight(),in.getSystemWindowInsetBottom());return in;});
+        TextView h=text("VirtualDrive Proxy",28,ACCENT);h.setTypeface(null,Typeface.BOLD);root.addView(h);root.addView(text("Independent WASM controller  •  v0.1.3",13,MUTED));
+        notice=text("Stationary lab / DHU only. No audio is generated on this phone.",14,WARN);root.addView(notice);
+        LinearLayout c=section(root,"Proxy connection");endpoint=new EditText(this);endpoint.setSingleLine(true);endpoint.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_URI);endpoint.setHint("192.168.x.x or wss://host/ws");endpoint.setText(getPreferences(MODE_PRIVATE).getString("endpoint",""));c.addView(endpoint);
+        pairing=new EditText(this);pairing.setSingleLine(true);pairing.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD);pairing.setHint("Pairing key (64 hex characters)");pairing.setText(getPreferences(MODE_PRIVATE).getString("app-key",""));c.addView(pairing);
+        LinearLayout cr=row();c.addView(cr);connect=button("Connect",()->{if(hasTransport())disconnect("Disconnected by user. Proxy lease may remain active.");else connect();});equal(cr,connect);refresh=button("Refresh",()->send("status"));equal(cr,refresh);link=text("Disconnected",14,MUTED);c.addView(link);auto=button("Auto connect (no IP)",()->openReverse(false));c.addView(auto);
+        LinearLayout dash=section(root,"Vehicle telemetry");LinearLayout m=row();dash.addView(m);speed=metric(m,"SPEED","km/h");rpm=metric(m,"RPM","rev/min");gear=metric(m,"GEAR","virtual");mode=text("Hook not connected",14,ACCENT);dash.addView(mode);details=text("Media / focus / sensor: unknown",13,MUTED);dash.addView(details);counts=text("PCM packets: —",13,MUTED);dash.addView(counts);
+        LinearLayout mix=section(root,"Motor gain");gainLabel=text("18% (0–25% lab range)",18,ACCENT);mix.addView(gainLabel);gain=new SeekBar(this);gain.setMax(25);gain.setProgress(18);mix.addView(gain);gain.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){public void onStartTrackingTouch(SeekBar s){dragging=true;}public void onStopTrackingTouch(SeekBar s){dragging=false;}public void onProgressChanged(SeekBar s,int n,boolean user){if(user)gainDirty=true;gainLabel.setText(n+"% (0–25% lab range)");}});apply=button("Apply motor gain",()->send("gain:"+gain.getProgress()));mix.addView(apply);mix.addView(text("Changes motor contribution only, not music volume. Apply explicitly.",12,MUTED));
+        LinearLayout ctrl=section(root,"Lab controls");holdBtn=button("Hold last speed (60 s)",()->confirm("Hold last speed?","Only for stationary DHU. Requires recent valid speed.","hold-bench"));ctrl.addView(holdBtn);arm=button("Start motor / arm (60 s)",()->confirm("Arm mixer?","Confirm that the vehicle is stationary or DHU is in use. Audio packets will be modified only if the proxy accepts this request.","arm-bench"));ctrl.addView(arm);stop=button("STOP MOTOR",()->send("stop"));stop.setTextColor(WARN);ctrl.addView(stop);reason=text("No hook response yet.",14,MUTED);ctrl.addView(reason);
+        LinearLayout inputs=section(root,"Vehicle inputs / virtual shifting");vehicleInfo=text("Waiting for raw SDR and sensors",13,MUTED);inputs.addView(vehicleInfo);
+        discoverBtn=button("Read SDR capabilities",()->send("discover"));inputs.addView(discoverBtn);
+        manualBtn=button("Switch to Manual",()->send(manual?"manual:off":"manual:on"));inputs.addView(manualBtn);
+        LinearLayout sr=row();inputs.addView(sr);downBtn=button("− Gear",()->send("shift:down"));upBtn=button("+ Gear",()->send("shift:up"));equal(sr,downBtn);equal(sr,upBtn);
+        rpmBtn=button("RPM source: Virtual",()->send(rpmSource==0?"rpm-source:real":"rpm-source:virtual"));inputs.addView(rpmBtn);
+        gearBtn=button("Gear source: Virtual",()->send(gearSource==0?"gear-source:hybrid":gearSource==2?"gear-source:real":"gear-source:virtual"));inputs.addView(gearBtn);
+        Switch hidSwitch=new Switch(this);hidSwitch.setText("Bluetooth HID shifter (F9/F10 • foreground)");hid=getPreferences(MODE_PRIVATE).getBoolean("hid-shifter",false);hidSwitch.setChecked(hid);hidSwitch.setOnCheckedChangeListener((v,on)->{hid=on;getPreferences(MODE_PRIVATE).edit().putBoolean("hid-shifter",on).apply();});inputs.addView(hidSwitch);
+        learnUp=button("Learn upshift (media key)",()->send("learn:up"));learnDown=button("Learn downshift (media key)",()->send("learn:down"));inputs.addView(learnUp);inputs.addView(learnDown);
+        steerBtn=button("Enable steering override (lab)",()->{if(steering)send("steering:off");else confirm("Override learned media keys?","Short presses will shift instead of controlling music while the mixer is armed in Manual mode. Stationary lab only.","steering:on");});inputs.addView(steerBtn);
+        inputs.addView(text("Only advertised media keys 87–90; no volume, phone, voice or navigation keys. Learning does not intercept.",12,MUTED));
+        LinearLayout diag=section(root,"Diagnostics");raw=text("—",12,MUTED);raw.setTypeface(Typeface.MONOSPACE);raw.setTextIsSelectable(true);diag.addView(raw);diag.addView(text("Preset: Crossplane V8 (current WASM renderer). Preset selection is not exposed by this hook yet.",12,MUTED));
+        controls();
+    }
+    void confirm(String title,String msg,String cmd){new AlertDialog.Builder(this).setTitle(title).setMessage(msg).setNegativeButton("Cancel",null).setPositiveButton("Confirm",(d,w)->send(cmd)).show();}
+    boolean hasTransport(){return socket!=null||broker!=null;}
+    void openReverse(boolean silent){
+        if(!foreground||hasTransport())return;
+        final String key=pairing.getText().toString().trim();
+        if(!key.matches("[0-9a-fA-F]{64}")){if(!silent)link.setText("Enter the 64-character pairing key once.");return;}
+        getPreferences(MODE_PRIVATE).edit().putString("app-key",key).apply();
+        final int g=++generation;
+        ReverseLink candidate=new ReverseLink(key,new ReverseLink.Listener(){
+            public void ready(){if(g!=generation)return;connected=true;link.setText("Reverse channel authenticated • checking hook");send("status");controls();}
+            public void response(String command,String payload){if(g!=generation)return;try{JSONObject e=new JSONObject();e.put("type","event");e.put("topic",TOPIC);e.put("payload",payload);receive(e.toString(),command);}catch(Exception ex){disconnect("Invalid reverse reply");}}
+            public void failed(String why){if(g==generation){disconnect(why);int retryGeneration=generation;ui.postDelayed(()->{if(foreground&&generation==retryGeneration&&!hasTransport())openReverse(true);},1500);}}
+        });
+        broker=candidate;waitingSince=SystemClock.elapsedRealtime();
+        if(!candidate.connect()){broker=null;candidate.close();if(!silent)link.setText("No reverse listener. Check pairing key / port.");}
+        else link.setText("Waiting for aa-proxy on port 24120…");controls();
+    }
+    void connect(){
+        final String url;try{url=Endpoint.normalize(endpoint.getText().toString());}catch(Exception e){link.setText(e.getMessage());return;}
+        if(url.startsWith("ws://")){new AlertDialog.Builder(this).setTitle("Trusted local network only").setMessage("This aa-proxy connection uses unencrypted WebSocket. Use only your own trusted lab network. No passwords are sent.").setNegativeButton("Cancel",null).setPositiveButton("Connect",(d,w)->open(url)).show();}else open(url);
+    }
+    void open(String url){if(!foreground || hasTransport())return;getPreferences(MODE_PRIVATE).edit().putString("endpoint",url).apply();endpoint.setText(url);final int g=++generation;waitingSince=SystemClock.elapsedRealtime();link.setText("Connecting…");
+        try{socket=client.newWebSocket(new Request.Builder().url(url).build(),new WebSocketListener(){
+            @Override public void onOpen(WebSocket ws,Response response){ui.post(()->{if(g!=generation)return;connected=true;link.setText("WebSocket connected • checking hook");send("status");controls();});}
+            @Override public void onMessage(WebSocket ws,String msg){ui.post(()->{if(g==generation)receive(msg);});}
+            @Override public void onClosing(WebSocket ws,int code,String why){ws.close(1000,null);ui.post(()->{if(g==generation)disconnect("Socket closed. Motor state unknown.");});}
+            @Override public void onFailure(WebSocket ws,Throwable t,Response response){ui.post(()->{if(g==generation)disconnect("Connection failed: "+t.getClass().getSimpleName()+". Motor state unknown.");});}
+        });}catch(Exception e){disconnect("Invalid connection: "+e.getMessage());}controls();
+    }
+    void send(String cmd){
+        if(!connected||!hasTransport())return;
+        if(broker!=null&&!pending.isEmpty())return;
+        if(!cmd.equals("stop") && !pending.isEmpty())return;
+        if(cmd.equals("stop") && pending.contains("stop"))return;
+        if(cmd.equals("arm-bench")&&!(hookReady&&renderer&&bench&&mediaReady&&(speedFresh||hold)))return;
+        if(cmd.equals("hold-bench")&&!(hookReady&&renderer&&bench))return;
+        if(cmd.startsWith("gain:")&&!(hookReady&&renderer))return;
+        try{JSONObject j=new JSONObject();j.put("type","script_event");j.put("topic",TOPIC);j.put("payload",cmd);if(pending.isEmpty())waitingSince=SystemClock.elapsedRealtime();pending.add(cmd);if(!(broker!=null?broker.send(cmd):socket.send(j.toString())))disconnect("Send failed. Motor state unknown.");else controls();}catch(Exception e){disconnect("Send failed. Motor state unknown.");}
+    }
+    void receive(String msg){receive(msg,null);}
+    void receive(String msg,String correlated){
+        try{JSONObject e=new JSONObject(msg);if(e.optString("type").equals("error")){disconnect("Proxy error: "+e.optString("message"));return;}if(!e.optString("type").equals("event")||!e.optString("topic").equals(TOPIC)||pending.isEmpty())return;
+            Object payload=e.opt("payload");if(!(payload instanceof String))throw new IllegalArgumentException("payload must be a JSON string");JSONObject r=new JSONObject((String)payload);String cmd;if(correlated!=null){if(!pending.removeFirstOccurrence(correlated))return;cmd=correlated;}else cmd=pending.removeFirst();waitingSince=SystemClock.elapsedRealtime();lastStatus=waitingSince;
+            if(r.has("error")){reason.setText("Rejected: "+r.optString("error"));raw.setText(r.toString(2));if(cmd.equals("stop"))disconnect("STOP unconfirmed. Reconnect and try again.");controls();return;}
+            String kind=r.optString("mode");if(!kind.equals("observe-only")&&!kind.equals("revforge-bench"))throw new IllegalArgumentException("Unexpected hook response");
+            if(!r.has("armed")||!(r.opt("armed") instanceof Boolean))throw new IllegalArgumentException("Missing armed state");
+            hookReady=true;renderer=kind.equals("revforge-bench");bench=r.optBoolean("bench_enabled");armed=r.optBoolean("armed");mediaReady=r.optBoolean("started")&&r.optBoolean("focus")&&r.optInt("media_channel",-1)>=0;speedFresh=r.optBoolean("speed_fresh");hold=r.optBoolean("bench_hold");
+            speed.setText(renderer&& (speedFresh||hold) ? num(r,"speed_kph",1):"—");rpm.setText(renderer&&armed?num(r,"rpm",0):"—");gear.setText(renderer&&armed?num(r,"gear",0):"—");
+            mode.setText(renderer?(armed?"ARMED • lab lease":"Revforge • stopped / unarmed"):"Probe • observe only");
+            link.setText((broker!=null?"Auto • ":"Hook connected • ")+kind);details.setText(renderer?"PCM "+r.optInt("rate")+" Hz / "+r.optInt("channels")+" ch  •  media "+(mediaReady?"ready":"not ready")+"\nSensor "+(speedFresh?"fresh":hold?"held":"stale")+"  •  bench "+(bench?"enabled":"disabled"):"Probe sensor channel: "+r.optString("context_sensor","—")+"  •  audio channels: "+r.optString("context_audio","—"));
+            counts.setText(renderer?"Observed "+r.optLong("observed")+"  •  mixed "+r.optLong("mixed")+"  •  skipped "+r.optLong("skipped"):"HU "+r.optLong("hu_packets")+"  •  MD "+r.optLong("md_packets")+"  •  candidates "+r.optLong("data_candidates"));
+            if(!dragging && renderer && r.has("gain")) { /* Preserve un-applied slider edits during status polls. */ if(cmd.startsWith("gain:")||!gainDirty)gain.setProgress(Math.max(0,Math.min(25,r.optInt("gain",18))));if(cmd.startsWith("gain:"))gainDirty=false; }
+            manual=r.optBoolean("manual");rpmSource=r.optInt("rpm_source");gearSource=r.optInt("gear_source");JSONObject v=r.optJSONObject("vehicle"),st=r.optJSONObject("steering");steering=st!=null&&st.optBoolean("enabled");
+            vehicleInfo.setText(v==null?"Host does not expose raw vehicle data yet":"SDR: "+v.optInt("sdr_bytes")+" bytes  • Sensors "+v.optString("sensor_channels")+"\nRequested "+v.optString("requested")+"\nKeys "+v.optString("input_channels")+"\nSamples "+v.optString("samples")+"\nLast key "+v.optString("last_key")+(st==null?"":"\nMapping "+st.toString()));
+            reason.setText(r.optString("reason",kind.equals("observe-only")?"No audio modification in probe mode.":"—"));raw.setText(r.toString(2));controls();
+        }catch(Exception ex){disconnect("Invalid hook response. Motor state unknown.");}
+    }
+    boolean gainDirty=false;
+    String num(JSONObject r,String key,int digits){double v=r.optDouble(key,Double.NaN);return Double.isFinite(v)?String.format(Locale.US,"%."+digits+"f",v):"—";}
+    void controls(){boolean idle=connected&&pending.isEmpty();
+        discoverBtn.setEnabled(idle&&hookReady);manualBtn.setEnabled(idle&&renderer);manualBtn.setText(manual?"Switch to Auto":"Switch to Manual");upBtn.setEnabled(idle&&renderer&&armed&&manual&&gearSource!=1);downBtn.setEnabled(upBtn.isEnabled());rpmBtn.setEnabled(idle&&renderer);gearBtn.setEnabled(idle&&renderer);rpmBtn.setText("RPM source: "+(rpmSource==1?"Real (fresh)":"Virtual"));gearBtn.setText("Gear source: "+(gearSource==1?"Real (1–6, fresh)":gearSource==2?"Hybrid P/N/R/D":"Virtual"));learnUp.setEnabled(idle&&renderer);learnDown.setEnabled(idle&&renderer);steerBtn.setEnabled(idle&&renderer);steerBtn.setText(steering?"Disable steering override":"Enable steering override (lab)");connect.setText(!hasTransport()?"Connect manually":"Disconnect");endpoint.setEnabled(!hasTransport());auto.setEnabled(!hasTransport());pairing.setEnabled(!hasTransport());refresh.setEnabled(idle);gain.setEnabled(hookReady&&renderer);apply.setEnabled(idle&&hookReady&&renderer);holdBtn.setEnabled(idle&&hookReady&&renderer&&bench);arm.setEnabled(idle&&hookReady&&renderer&&bench&&mediaReady&&(speedFresh||hold));stop.setEnabled(connected&&hookReady&&renderer&&!pending.contains("stop")&&(broker==null||idle));}
+    void disconnect(String why){++generation;WebSocket old=socket;socket=null;ReverseLink oldBroker=broker;broker=null;if(oldBroker!=null)oldBroker.close();connected=false;pending.clear();queuedShift=null;if(old!=null)old.cancel();hookReady=renderer=bench=armed=mediaReady=speedFresh=hold=manual=steering=false;vehicleInfo.setText("Disconnected");gainDirty=false;link.setText(why);speed.setText("—");rpm.setText("—");gear.setText("—");mode.setText("Hook disconnected • state unknown");details.setText("Media / focus / sensor: unknown");counts.setText("PCM packets: —");reason.setText("No confirmed live state. A remote bench lease can persist up to 60 s.");raw.setText("—");controls();}
+    @Override protected void onStart(){super.onStart();foreground=true;ui.post(tick);if(!hasTransport())openReverse(true);}
+    @Override protected void onStop(){foreground=false;ui.removeCallbacks(tick);if(hasTransport())disconnect("Controller left foreground. Remote lease may remain active.");super.onStop();}
+    @Override protected void onDestroy(){ui.removeCallbacksAndMessages(null);if(socket!=null)socket.cancel();if(broker!=null)broker.close();client.dispatcher().executorService().shutdown();client.connectionPool().evictAll();super.onDestroy();}
+}

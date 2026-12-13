@@ -1,0 +1,49 @@
+/target/
+/build-host/
+/build-wasi*/
+/dist/
+/.toolchains/
+/.sound-cache/
+/.idea/
+.DS_Store
+**/.DS_Store
+**/.gradle/
+**/build/
+**/local.properties
+*.jks
+*.keystore
+*.key
+*.pem
+*.p12
+*.apk
+*.log
+__pycache__/
+# CMake generated files
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+CTestTestfile.cmake
+CMakeUserPresets.json
+install_manifest.txt
+compile_commands.json
+_CMakeTestCompile/
+_deps/
+
+# Build directories
+build/
+build-*/
+cmake-build-*/
+
+# Ninja
+build.ninja
+rules.ninja
+.ninja_deps
+.ninja_log
+
+# Compiled files
+*.o
+*.a
+*.so
+*.dylib
+*.dll
+*.exe

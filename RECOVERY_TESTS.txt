@@ -1,0 +1,41 @@
+PASS v0.1.1 src/lib.rs
+PASS v0.1.1 tools/lab-connect.sh
+PASS v0.1.1 tools/lab-build.sh
+PASS v0.1.1 tools/setup-wasi.sh
+PASS v0.1.2 tools/wasi-layout.sh
+PASS v0.1.2 tools/build.sh
+PASS v0.1.2 tools/lab-build.sh
+PASS v0.1.2 tools/setup-wasi.sh
+PASS v0.1.2 tools/offline-check.sh
+PASS v0.1.3 tools/wasi-layout.sh
+PASS v0.1.3 tools/setup-wasi.sh
+PASS v0.1.4 src/lib.rs
+PASS v0.1.4 android-controller/app/src/main/AndroidManifest.xml
+PASS v0.1.4 android-controller/app/build.gradle.kts
+PASS v0.1.4 android-controller/tools/build-apk.sh
+PASS v0.1.4 android-controller/app/src/main/java/com/virtualdrive/proxy/controller/CompanionLink.java
+PASS v0.1.4 android-controller/app/src/main/java/com/virtualdrive/proxy/controller/MainActivity.java
+PASS v0.1.5 wit/world.wit
+PASS v0.1.5 src/lib.rs
+PASS v0.1.5 android-controller/app/src/main/AndroidManifest.xml
+PASS v0.1.5 android-controller/app/src/main/java/com/virtualdrive/proxy/controller/CompanionLink.java
+PASS v0.1.5 android-controller/app/src/main/java/com/virtualdrive/proxy/controller/MainActivity.java
+PASS v0.1.5 android-controller/app/build.gradle.kts
+PASS v0.1.5 android-controller/tools/build-apk.sh
+PASS v0.1.5 android-controller/app/src/main/java/com/virtualdrive/proxy/controller/ReverseLink.java
+PASS v0.1.5 android-controller/app/src/main/java/com/virtualdrive/proxy/controller/AppWire.java
+PASS v0.1.7 wit/world.wit
+PASS v0.1.7 cpp/core.cpp
+PASS v0.1.7 cpp/core.hpp
+PASS v0.1.7 Cargo.toml
+PASS v0.1.7 src/lib.rs
+PASS v0.1.7 android-controller/app/src/main/java/com/virtualdrive/proxy/controller/MainActivity.java
+PASS v0.1.7 android-controller/app/build.gradle.kts
+PASS v0.1.7 android-controller/tools/build-apk.sh
+PASS v0.1.7 cpp/test.cpp
+PASS byte-identical guest WIT vs current aa-proxy Archive(1).zip
+PASS native standalone physics: SI validation, A/B/C, slope, braking, acceleration decay, grade freshness
+PASS Android parity: 21 samples, 126 numeric outputs vs supplied current Android VirtualThrottle for speed-only 4% grade trace (tolerance 1e-8)
+PASS recovered Controller endpoint normalization, 14 cases
+PASS recovered Controller HMAC + authenticated reverse handshake + five mocked commands; mock sees expected EOF after client closes
+NOT RUN: Rust/WASI component compilation, actual Revforge audio/core linkage, Android Gradle build, host deployment, DHU and road tests (toolchains/native source/hardware unavailable here)

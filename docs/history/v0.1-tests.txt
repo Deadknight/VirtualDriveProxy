@@ -1,0 +1,4 @@
+{"mode":"revforge-bench","bench_enabled":true,"armed":true,"media_channel":4,"sensor_channel":2,"rate":48000,"channels":2,"started":true,"focus":true,"speed_fresh":true,"bench_hold":false,"speed_kph":72.0,"rpm":4519,"gear":2,"gain":18,"observed":101,"mixed":100,"skipped":1,"reason":"armed (bench, 60 s max)"}
+PASS: actual Revforge, 100 PCM frames, original header/length, wrong leg, guidance, AAC, fragments, stale speed, focus loss, disconnect
+
+PASS: WIT snapshot identical to supplied aap.zip. Bash and Python syntax checks. Actual WASM build and proxy runtime not tested (Rust/WASI SDK unavailable).
