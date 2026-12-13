@@ -88,6 +88,8 @@ int main(){
  assert(std::abs(mono_level-mono_width)<1e-7);assert(state("\"stereo_active\":false"));
  std::puts("PASS: mock low-amplitude 2x boost and mono fallback");
  #endif
+ vd_reset();vd_set_production(1,1);vd_set_setting(40,1);vd_set_setting(41,4);session();speed();assert(pcm(1));assert(std::strstr(vd_motion_status(),"\"cal_gearbox\":true"));assert(std::strstr(vd_motion_status(),"\"drive_mode\":4"));advance(2100);assert(!pcm(2));speed();assert(pcm(3));
+ std::puts("PASS opt-in CAL gearbox render and stale speed bypass");
  const char* ids[]={"city_14","four_cyl_sport","three_cyl_turbo","hot_hatch_turbo","hot_hatch_na","five_cyl_turbo","inline_six","v6_gt","flat_six","boxer_four_turbo","v8_cross_plane","v10_open","v12","diesel_four","retro_coupe","v8_supercharged","carb_twin_cam","twin_rotor_13","vr6_golf","w12_continental","w16_hypercar","v16_cadillac","two_stroke_triple"};
  for(auto id:ids){vd_reset();vd_set_engine(id,nullptr,0,6000,0);vd_set_production(1,1);session();speed();unsigned changed=0;for(unsigned i=1;i<=50;++i)changed+=pcm(i);assert(changed>0);assert(std::strstr(vd_audio_status(),"\"nonfinite_samples\":0"));std::printf("PASS render %s: %u/50 changed\n",id,changed);}
 }

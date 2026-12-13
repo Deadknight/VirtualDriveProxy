@@ -140,6 +140,7 @@ impl Guest for Hook {
         if topic!=TOPIC && !bridge{return String::new();}
         #[cfg(feature="renderer")] {
             match payload.as_str(){"status"|"discover"=>{},
+            p if p.starts_with("audio:")=>{if host::get_config("production-local-control").as_deref()!=Some("true"){return "{\"error\":\"Live override disabled; use Companion config API or explicit trusted-lab local control\"}".into();}let Some((key,val))=p[6..].split_once(':')else{return "{\"error\":\"invalid audio command\"}".into();};let (id,lo,hi)=match key{"gain"=>(30,0,65),"music"=>(31,60,100),"overboost"=>(35,100,200),"stereo"=>(36,0,1),"width"=>(37,0,100),"duck"=>(38,0,1),"duck-percent"=>(39,0,40),"cal-gearbox"=>(40,0,1),"drive-mode"=>(41,0,4),"shift-ms"=>(42,100,1200),_=>return "{\"error\":\"unknown setting\"}".into()};let Ok(n)=val.parse::<i32>()else{return "{\"error\":\"invalid setting value\"}".into();};if n<lo||n>hi||(id==41&&n==3){return "{\"error\":\"setting out of range\"}".into();}unsafe{render::vd_set_setting(id,n);}},
             "manual:on"|"manual:off"=>unsafe{render::vd_set_manual((payload=="manual:on") as i32)},
             "shift:up"|"shift:down"=>{if unsafe{render::vd_shift(if payload=="shift:up"{1}else{-1})}==0{return "{\"error\":\"shift refused: require armed manual mode, valid speed, safe RPM and gear\"}".into();}},
             "learn:up"|"learn:down"=>KEYS.with(|c|{let mut k=c.borrow_mut();sync_session(&mut k,&state());k.enabled=false;k.last=state()["last_key"]["seq"].as_u64().unwrap_or(0);k.learn=if payload=="learn:up"{1}else{-1};}),
