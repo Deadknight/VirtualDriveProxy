@@ -11,6 +11,8 @@ case "${1:---real}" in
   "$BIN/cal-gearbox"
   "${CXX:-c++}" -std=c++20 -O2 cpp/hu_imu_test.cpp -o "$BIN/hu-imu"
   "$BIN/hu-imu"
+  "${CXX:-c++}" -std=c++20 -O2 cpp/hu_native_test.cpp -o "$BIN/hu-native"
+  "$BIN/hu-native"
   "${CXX:-c++}" -std=c++20 -O2 -DVD_TEST_CLOCK -DVD_MOCK_RENDERER -Itests/mock cpp/core.cpp cpp/production_test.cpp -o "$BIN/test"
   "$BIN/test"
   "${CXX:-c++}" -std=c++20 -O2 -Itests/mock cpp/core.cpp cpp/test.cpp -o "$BIN/bench"

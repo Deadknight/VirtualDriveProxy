@@ -21,6 +21,7 @@ void vd_set_setting(int id,int value);
 void vd_set_ratios(const double* ratios);
 void vd_set_ratios_n(const double* ratios,size_t n);
 const char* vd_motion_status();
+const char* vd_sensor_status();
 void vd_set_engine(const char* id,const char* json,size_t len,double redline,double boost);
 void vd_set_manual(int enabled);
 void vd_set_sources(int rpm,int gear);

@@ -90,6 +90,15 @@ int main(){
  #endif
  vd_reset();vd_set_production(1,1);vd_set_setting(40,1);vd_set_setting(41,4);session();speed();assert(pcm(1));assert(std::strstr(vd_motion_status(),"\"cal_gearbox\":true"));assert(std::strstr(vd_motion_status(),"\"drive_mode\":4"));advance(2100);assert(!pcm(2));speed();assert(pcm(3));
  std::puts("PASS opt-in CAL gearbox render and stale speed bypass");
+ // Native sensor batch parser: optional fields, signed int32, passive only, reset/error.
+ vd_reset();vd_set_production(1,1);vd_set_advanced(1);vd_set_setting(43,4);vd_set_setting(44,1);vd_set_setting(45,1);session();
+ B compass=u(1,90000000);add(compass,u(2,5000000));add(compass,u(3,0));
+ B batch=msg(2,compass);add(batch,msg(7,u(1,1)));B dr=u(1,123);add(dr,u(2,1000));add(dr,u(2,2000));add(batch,msg(14,dr));add(batch,msg(21,u(1,8)));add(batch,msg(3,u(1,0)));
+ assert(!send(2,32771,batch));assert(std::strstr(vd_sensor_status(),"\"pitch_deg\":5.000"));assert(std::strstr(vd_sensor_status(),"\"parking_assist_active\":true"));assert(std::strstr(vd_sensor_status(),"\"wheel_kph\":[3.60,7.20]"));assert(std::strstr(vd_sensor_status(),"\"satellites_used\":8"));assert(pcm(1));
+ speed();assert(std::strstr(vd_sensor_status(),"\"parking_brake\":null"));send(2,32772,u(1,2));assert(std::strstr(vd_sensor_status(),"\"pitch_deg\":null"));
+ B a=u(1,0);add(a,u(2,static_cast<unsigned>(-1000)));add(a,u(3,9800));send(2,32771,msg(19,a));assert(std::strstr(vd_sensor_status(),"\"19\":[1,0,"));send(2,32771,msg(19,u(1,0)));assert(std::strstr(vd_sensor_status(),"\"19\":[1,1,-1,"));
+ send(2,32771,msg(21,u(1,5)),0);assert(std::strstr(vd_sensor_status(),"\"satellites_used\":8"));advance(2100);assert(!pcm(2));session();assert(std::strstr(vd_sensor_status(),"\"19\":[0,0,-1,"));
+ std::puts("PASS native sensor packet parsing, error/reset, wrong leg, stale speed bypass");
  const char* ids[]={"city_14","four_cyl_sport","three_cyl_turbo","hot_hatch_turbo","hot_hatch_na","five_cyl_turbo","inline_six","v6_gt","flat_six","boxer_four_turbo","v8_cross_plane","v10_open","v12","diesel_four","retro_coupe","v8_supercharged","carb_twin_cam","twin_rotor_13","vr6_golf","w12_continental","w16_hypercar","v16_cadillac","two_stroke_triple"};
  for(auto id:ids){vd_reset();vd_set_engine(id,nullptr,0,6000,0);vd_set_production(1,1);session();speed();unsigned changed=0;for(unsigned i=1;i<=50;++i)changed+=pcm(i);assert(changed>0);assert(std::strstr(vd_audio_status(),"\"nonfinite_samples\":0"));std::printf("PASS render %s: %u/50 changed\n",id,changed);}
 }
