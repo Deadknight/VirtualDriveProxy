@@ -10,7 +10,7 @@ final class ReverseLink {
     final byte[] key;final Listener listener;final Handler ui=new Handler(Looper.getMainLooper());
     final ArrayBlockingQueue<String> commands=new ArrayBlockingQueue<>(1);
     volatile boolean closed=false,authenticated=false;volatile Socket active;ServerSocket server;Thread worker;
-    ReverseLink(String secret,Listener listener){this.key=AppWire.unhex(secret);this.listener=listener;}
+    ReverseLink(String secret,Listener listener){this.key=AppWire.pairingSecret(secret);this.listener=listener;}
     boolean connect(){try{server=new ServerSocket();server.setReuseAddress(true);server.bind(new InetSocketAddress(AppWire.PORT),2);worker=new Thread(this::run,"vd-app-services");worker.setDaemon(true);worker.start();return true;}catch(IOException e){close();return false;}}
     void run(){try{
         while(!closed){
@@ -20,7 +20,7 @@ final class ReverseLink {
                 String ctx;
                 try{ctx=AppWire.handshake(in,out,key);}catch(Exception bad){continue;} // unpaired clients cannot dispatch commands
                 if(closed)return;authenticated=true;ui.post(()->{if(!closed)listener.ready();});long seq=1;
-                while(!closed){String cmd=commands.poll(12,TimeUnit.SECONDS);if(cmd==null)throw new IOException("idle timeout");String reply=AppWire.request(in,out,key,ctx,seq++,cmd);ui.post(()->{if(!closed)listener.response(cmd,reply);});}
+                while(!closed){String cmd=commands.poll(12,TimeUnit.SECONDS);if(cmd==null)throw new IOException("idle timeout");sock.setSoTimeout(cmd.equals("@cfg/save")?60000:cmd.startsWith("@cfg/")?15000:4000);String reply=AppWire.request(in,out,key,ctx,seq++,cmd);ui.post(()->{if(!closed)listener.response(cmd,reply);});}
             }finally{active=null;}
         }
     }catch(Exception e){if(!closed)ui.post(()->{if(!closed)listener.failed("Reverse channel lost. Reconnect; motor state unknown.");});}finally{authenticated=false;}}

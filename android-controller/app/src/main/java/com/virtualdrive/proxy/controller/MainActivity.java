@@ -35,13 +35,18 @@ public class MainActivity extends Activity {
     final Handler ui=new Handler(Looper.getMainLooper());
     final OkHttpClient client=new OkHttpClient.Builder().connectTimeout(5,TimeUnit.SECONDS).pingInterval(15,TimeUnit.SECONDS).retryOnConnectionFailure(false).followRedirects(false).followSslRedirects(false).build();
     final ArrayDeque<String> pending=new ArrayDeque<>();
-    WebSocket socket; ReverseLink broker; Button auto;  boolean connected=false, foreground=false, hookReady=false, renderer=false, bench=false, armed=false, mediaReady=false, speedFresh=false, hold=false, dragging=false;
+    final PollActionQueue deferred=new PollActionQueue();
+    String latestRaw="—";
+    ConfigEditor configEditor; Button configButton;
+    WebSocket socket; ManualWire manualWire; ReverseLink broker; Button auto;  boolean connected=false, foreground=false, hookReady=false, renderer=false, bench=false, armed=false, mediaReady=false, speedFresh=false, hold=false, dragging=false;
     long waitingSince=0, lastStatus=0; int generation=0;
     EditText pairing; EditText endpoint; TextView link, speed, rpm, gear, mode, details, counts, reason, gainLabel, raw, notice; Button connect, refresh, holdBtn, arm, stop, apply; SeekBar gain;
     final Runnable tick=new Runnable(){public void run(){
         if(!foreground)return;
         long t=SystemClock.elapsedRealtime();
-        if(hasTransport() && ((!connected && broker==null && t-waitingSince>8000) || (!pending.isEmpty() && t-waitingSince>5000))) {
+        if(broker!=null&&!connected&&t-waitingSince>15000){
+            disconnect("Auto connect timed out. Check key / AA session, or enter proxy IP and Connect manually.");
+        } else if(hasTransport() && ((!connected && broker==null && t-waitingSince>12000) || (!pending.isEmpty() && t-waitingSince>("@cfg/save".equals(pending.peekFirst())?60000:pending.peekFirst().startsWith("@cfg/")?15000:5000)))) {
             disconnect("Response timeout. Motor state unknown; reconnect and STOP if needed.");
         } else if(connected && pending.isEmpty() && queuedShift!=null){String cmd=queuedShift;queuedShift=null;if(t-queuedShiftAt<=400&&manual&&armed&&gearSource!=1)send(cmd);}
         else if(connected && pending.isEmpty() && t-lastStatus>=2000) send("status");
@@ -56,14 +61,14 @@ public class MainActivity extends Activity {
     Button button(String s,Runnable r){Button b=new Button(this);b.setText(s);b.setAllCaps(false);b.setOnClickListener(v->r.run());return b;}
     void equal(LinearLayout row,View child){row.addView(child,new LinearLayout.LayoutParams(0,-2,1));}
     TextView metric(LinearLayout row,String title,String unit){LinearLayout c=col();equal(row,c);c.addView(text(title,12,MUTED));TextView v=text("—",28,FG);v.setTypeface(null,Typeface.BOLD);c.addView(v);c.addView(text(unit,12,MUTED));return v;}
-    @Override public void onCreate(Bundle b){super.onCreate(b);
+    @Override public void onCreate(Bundle savedInstanceState){super.onCreate(savedInstanceState);
         ScrollView scroll=new ScrollView(this);scroll.setFillViewport(true);scroll.setBackgroundColor(BG);
         LinearLayout root=col();root.setPadding(dp(18),dp(18),dp(18),dp(24));scroll.addView(root);setContentView(scroll);
         scroll.setOnApplyWindowInsetsListener((v,in)->{v.setPadding(in.getSystemWindowInsetLeft(),in.getSystemWindowInsetTop(),in.getSystemWindowInsetRight(),in.getSystemWindowInsetBottom());return in;});
-        TextView h=text("VirtualDrive Proxy",28,ACCENT);h.setTypeface(null,Typeface.BOLD);root.addView(h);root.addView(text("WASM controller  •  v0.3.0",13,MUTED));
+        TextView h=text("VirtualDrive Proxy",28,ACCENT);h.setTypeface(null,Typeface.BOLD);root.addView(h);root.addView(text("WASM controller  •  v0.3.3",13,MUTED));
         notice=text("Production control / stationary lab bench. No audio is generated on this phone.",14,WARN);root.addView(notice);
         LinearLayout c=section(root,"Proxy connection");endpoint=new EditText(this);endpoint.setSingleLine(true);endpoint.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_URI);endpoint.setHint("192.168.x.x or wss://host/ws");endpoint.setText(getPreferences(MODE_PRIVATE).getString("endpoint",""));c.addView(endpoint);
-        pairing=new EditText(this);pairing.setSingleLine(true);pairing.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD);pairing.setHint("Pairing key (64 hex characters)");pairing.setText(getPreferences(MODE_PRIVATE).getString("app-key",""));c.addView(pairing);
+        pairing=new EditText(this);pairing.setSingleLine(true);pairing.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD);pairing.setHint("Pairing key (custom or 64 hex)");pairing.setText(getPreferences(MODE_PRIVATE).getString("app-key",""));c.addView(pairing);
         LinearLayout cr=row();c.addView(cr);connect=button("Connect",()->{if(hasTransport())disconnect("Disconnected by user. Proxy lease may remain active.");else connect();});equal(cr,connect);refresh=button("Refresh",()->send("status"));equal(cr,refresh);link=text("Disconnected",14,MUTED);c.addView(link);auto=button("Auto connect (no IP)",()->openReverse(false));c.addView(auto);
         LinearLayout dash=section(root,"Vehicle telemetry");LinearLayout m=row();dash.addView(m);speed=metric(m,"SPEED","km/h");rpm=metric(m,"RPM","rev/min");gear=metric(m,"GEAR","virtual");mode=text("Hook not connected",14,ACCENT);dash.addView(mode);details=text("Media / focus / sensor: unknown",13,MUTED);dash.addView(details);counts=text("PCM packets: —",13,MUTED);dash.addView(counts);
         LinearLayout mix=section(root,"Motor gain");gainLabel=text("18% (0–25% lab range)",18,ACCENT);mix.addView(gainLabel);gain=new SeekBar(this);gain.setMax(25);gain.setProgress(18);mix.addView(gain);gain.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){public void onStartTrackingTouch(SeekBar s){dragging=true;}public void onStopTrackingTouch(SeekBar s){dragging=false;}public void onProgressChanged(SeekBar s,int n,boolean user){if(user)gainDirty=true;gainLabel.setText(n+"% (0–25% lab range)");}});apply=button("Apply motor gain",()->send("gain:"+gain.getProgress()));mix.addView(apply);mix.addView(text("Changes motor contribution only, not music volume. Apply explicitly.",12,MUTED));
@@ -72,8 +77,11 @@ public class MainActivity extends Activity {
         liveSetting("Production gain", "gain",0,65,40);liveSetting("Original music", "music",60,100,100);liveSetting("Overboost", "overboost",100,200,100);liveSetting("Stereo (0 off / 1 on)", "stereo",0,1,0);liveSetting("Stereo width", "width",0,100,65);liveSetting("Notification duck (0 off / 1 on)", "duck",0,1,1);liveSetting("Duck level", "duck-percent",0,40,20);liveSetting("CAL gearbox (0 legacy / 1 CAL)", "cal-gearbox",0,1,0);liveSetting("Shift duration (ms)", "shift-ms",100,1200,280);
         liveSetting("Background mix", "background",0,100,100);liveSetting("Spatial (0 off / 1 on)","spatial",0,1,0);liveSetting("Engine placement (0 front / 1 mid / 2 rear)","engine-position",0,2,0);liveSetting("Exhaust (0 left / 1 right / 2 dual / 3 center)","exhaust-position",0,3,2);liveSetting("Listener (0 driver / 1 passenger / 2 center)","spatial-listener",0,2,2);liveSetting("Cabin reflections","reflections",0,100,35);liveSetting("Bass focus","bass-focus",0,100,80);
         for(int d:new int[]{0,1,2,4}){final int drive=d;Button driveButton=button(new String[]{"Eco","Comfort","Sport","Manual","Track"}[d],()->send("audio:drive-mode:"+drive));liveButtons.add(driveButton);productionPanel.addView(driveButton);}
-        productionPanel.addView(text("Live overrides require explicit production-local-control in a trusted lab. Use the proxy dashboard for persistent settings.",12,MUTED));
-        LinearLayout garage=section(root,"Custom engine garage");garage.addView(text("Save current persistent dashboard engine, tuning, audio and virtual gearing. Use only while parked with AA disconnected. Local dashboard access required.",13,MUTED));garage.addView(button("Manage saved engines",()->new AlertDialog.Builder(this).setTitle("Manage engine presets").setMessage("Park and disconnect Android Auto before changing presets. Continue using the trusted local dashboard address?").setNegativeButton("Cancel",null).setPositiveButton("Continue",(dialog,which)->presetRead()).show()));
+        productionPanel.addView(text("Live overrides require explicit production-local-control in a trusted lab. Use Engine configuration for persistent settings.",12,MUTED));
+        LinearLayout garage=section(root,"Engine configuration / My Garage");
+        garage.addView(text("All declared settings and saved engine presets via the authenticated connection. Edit while parked. Live controls above are temporary; saved settings below are persistent.",13,MUTED));
+        configEditor=new ConfigEditor(this);
+        configButton=button("Open configuration / My Garage",()->configEditor.open());garage.addView(configButton);
         LinearLayout ctrl=section(root,"Lab controls");holdBtn=button("Hold last speed (60 s)",()->confirm("Hold last speed?","Only for stationary DHU. Requires recent valid speed.","hold-bench"));ctrl.addView(holdBtn);arm=button("Start motor / arm (60 s)",()->confirm("Arm mixer?","Confirm that the vehicle is stationary or DHU is in use. Audio packets will be modified only if the proxy accepts this request.","arm-bench"));ctrl.addView(arm);stop=button("STOP MOTOR",()->send("stop"));stop.setTextColor(WARN);ctrl.addView(stop);reason=text("No hook response yet.",14,MUTED);ctrl.addView(reason);
         LinearLayout inputs=section(root,"Vehicle inputs / virtual shifting");vehicleInfo=text("Waiting for raw SDR and sensors",13,MUTED);inputs.addView(vehicleInfo);huInfo=text("HU sensor diagnostics: waiting for proxy",13,MUTED);inputs.addView(huInfo);
         discoverBtn=button("Read SDR capabilities",()->send("discover"));inputs.addView(discoverBtn);
@@ -85,7 +93,7 @@ public class MainActivity extends Activity {
         learnUp=button("Learn upshift (media key)",()->send("learn:up"));learnDown=button("Learn downshift (media key)",()->send("learn:down"));inputs.addView(learnUp);inputs.addView(learnDown);
         steerBtn=button("Enable steering override (lab)",()->{if(steering)send("steering:off");else confirm("Override learned media keys?","Short presses will shift instead of controlling music while the mixer is armed in Manual mode. Stationary lab only.","steering:on");});inputs.addView(steerBtn);
         inputs.addView(text("Only advertised media keys 87–90; no volume, phone, voice or navigation keys. Learning does not intercept.",12,MUTED));
-        LinearLayout diag=section(root,"Diagnostics");raw=text("—",12,MUTED);raw.setTypeface(Typeface.MONOSPACE);raw.setTextIsSelectable(true);diag.addView(raw);diag.addView(text("Preset and detailed settings are available in the proxy dashboard.",12,MUTED));
+        LinearLayout diag=section(root,"Diagnostics");diag.addView(button("Show latest response",()->{if(raw!=null)setTextIfChanged(raw,latestRaw);}));raw=text("Tap Show latest response for a snapshot.",12,MUTED);raw.setTypeface(Typeface.MONOSPACE);raw.setTextIsSelectable(true);diag.addView(raw);diag.addView(text("Snapshots do not redraw during telemetry polling. Preset and detailed settings are available in Engine configuration.",12,MUTED));
         controls();
     }
     void presetRead(){
@@ -99,7 +107,7 @@ public class MainActivity extends Activity {
     void openReverse(boolean silent){
         if(!foreground||hasTransport())return;
         final String key=pairing.getText().toString().trim();
-        if(!key.matches("[0-9a-fA-F]{64}")){if(!silent)link.setText("Enter the 64-character pairing key once.");return;}
+        if(!AppWire.validPairingKey(key)){if(!silent)link.setText("Enter a pairing key (max 1024 UTF-8 bytes; revoke is reserved).");return;}
         getPreferences(MODE_PRIVATE).edit().putString("app-key",key).apply();
         final int g=++generation;
         ReverseLink candidate=new ReverseLink(key,new ReverseLink.Listener(){
@@ -111,46 +119,69 @@ public class MainActivity extends Activity {
         if(!candidate.connect()){broker=null;candidate.close();if(!silent)link.setText("No reverse listener. Check pairing key / port.");}
         else link.setText("Waiting for aa-proxy on port 24120…");controls();
     }
+    boolean authenticated(){return connected&&(broker!=null||(manualWire!=null&&manualWire.ready()));}
     void connect(){
         final String url;try{url=Endpoint.normalize(endpoint.getText().toString());}catch(Exception e){link.setText(e.getMessage());return;}
-        if(url.startsWith("ws://")){new AlertDialog.Builder(this).setTitle("Trusted local network only").setMessage("This aa-proxy connection uses unencrypted WebSocket. Use only your own trusted lab network. No passwords are sent.").setNegativeButton("Cancel",null).setPositiveButton("Connect",(d,w)->open(url)).show();}else open(url);
+        final String key=pairing.getText().toString().trim();
+        if(!AppWire.validPairingKey(key)){link.setText("Enter the same pairing key as the WASM dashboard.");return;}
+        if(url.startsWith("ws://")){new AlertDialog.Builder(this).setTitle("Trusted local network only").setMessage("Commands and replies are HMAC authenticated but not encrypted. Use your trusted local network and a strong pairing key.").setNegativeButton("Cancel",null).setPositiveButton("Connect",(d,w)->open(url,key)).show();}else open(url,key);
     }
-    void open(String url){if(!foreground || hasTransport())return;getPreferences(MODE_PRIVATE).edit().putString("endpoint",url).apply();endpoint.setText(url);final int g=++generation;waitingSince=SystemClock.elapsedRealtime();link.setText("Connecting…");
-        try{socket=client.newWebSocket(new Request.Builder().url(url).build(),new WebSocketListener(){
-            @Override public void onOpen(WebSocket ws,Response response){ui.post(()->{if(g!=generation)return;connected=true;link.setText("WebSocket connected • checking hook");send("status");controls();});}
-            @Override public void onMessage(WebSocket ws,String msg){ui.post(()->{if(g==generation)receive(msg);});}
-            @Override public void onClosing(WebSocket ws,int code,String why){ws.close(1000,null);ui.post(()->{if(g==generation)disconnect("Socket closed. Motor state unknown.");});}
-            @Override public void onFailure(WebSocket ws,Throwable t,Response response){ui.post(()->{if(g==generation)disconnect("Connection failed: "+t.getClass().getSimpleName()+". Motor state unknown.");});}
+    void open(String url,String key){
+        if(!foreground || hasTransport())return;
+        getPreferences(MODE_PRIVATE).edit().putString("endpoint",url).putString("app-key",key).apply();endpoint.setText(url);
+        final int g=++generation;waitingSince=SystemClock.elapsedRealtime();link.setText("Connecting / authenticating…");
+        final ManualWire wire=new ManualWire(key);manualWire=wire;
+        try{socket=client.newWebSocket(new Request.Builder().url(url+"/app-services").build(),new WebSocketListener(){
+            @Override public void onOpen(WebSocket ws,Response response){ui.post(()->{if(g!=generation)return;if(!ws.send(wire.hello()))disconnect("Pairing handshake send failed.");});}
+            @Override public void onMessage(WebSocket ws,String msg){ui.post(()->{
+                if(g!=generation)return;
+                try{
+                    if(wire.awaitingChallenge()){if(!ws.send(wire.authenticate(msg)))throw new java.io.IOException("Pairing send failed");return;}
+                    if(!wire.ready()){wire.confirmReady(msg);connected=true;link.setText("Manual • authenticated • checking hook");send("status");controls();return;}
+                    String reply=wire.response(msg);String cmd=pending.peekFirst();if(cmd==null)throw new java.io.IOException("Unsolicited reply");
+                    JSONObject e=new JSONObject();e.put("type","event");e.put("topic",TOPIC);e.put("payload",reply);receive(e.toString(),cmd);
+                }catch(Exception ex){disconnect("Authenticated channel rejected: "+ex.getMessage());}
+            });}
+            @Override public void onClosing(WebSocket ws,int code,String why){ws.close(1000,null);ui.post(()->{if(g==generation)disconnect(connected?"Socket closed. Motor state unknown.":"Pairing failed: check key, loaded WASM service and proxy version.");});}
+            @Override public void onFailure(WebSocket ws,Throwable t,Response response){ui.post(()->{if(g==generation)disconnect(response!=null?"Connection failed (HTTP "+response.code()+"). Check AAP update / service.":"Connection failed: check proxy address and network.");});}
         });}catch(Exception e){disconnect("Invalid connection: "+e.getMessage());}controls();
     }
     void send(String cmd){
         if(!connected||!hasTransport())return;
-        if(broker!=null&&!pending.isEmpty())return;
-        if(!cmd.equals("stop") && !pending.isEmpty())return;
-        if(cmd.equals("stop") && pending.contains("stop"))return;
+        if(!authenticated())return;
+        if(cmd.equals("stop")&&!(hookReady&&renderer))return;
         if(cmd.equals("arm-bench")&&!(hookReady&&renderer&&bench&&mediaReady&&(speedFresh||hold)))return;
         if(cmd.equals("hold-bench")&&!(hookReady&&renderer&&bench))return;
         if(cmd.startsWith("gain:")&&!(hookReady&&renderer&&!production))return;
-        if((cmd.startsWith("audio:")||cmd.equals("resume"))&&!(hookReady&&production&&broker!=null))return;
-        try{JSONObject j=new JSONObject();j.put("type","script_event");j.put("topic",TOPIC);j.put("payload",cmd);if(pending.isEmpty())waitingSince=SystemClock.elapsedRealtime();pending.add(cmd);if(!(broker!=null?broker.send(cmd):socket.send(j.toString())))disconnect("Send failed. Motor state unknown.");else controls();}catch(Exception e){disconnect("Send failed. Motor state unknown.");}
+        if((cmd.startsWith("audio:")||cmd.equals("resume"))&&!(hookReady&&production&&authenticated()))return;
+        if(!pending.isEmpty()){
+            if(hookReady&&deferred.offer(pending.peekFirst(),cmd)){controls();}
+            return;
+        }
+        try{if(pending.isEmpty())waitingSince=SystemClock.elapsedRealtime();pending.add(cmd);if(!(broker!=null?broker.send(cmd):socket.send(manualWire.request(cmd))))disconnect("Send failed. Motor state unknown.");else controls();}catch(Exception e){disconnect("Send failed. Motor state unknown.");}
     }
     void receive(String msg){receive(msg,null);}
     void receive(String msg,String correlated){
         try{JSONObject e=new JSONObject(msg);if(e.optString("type").equals("error")){disconnect("Proxy error: "+e.optString("message"));return;}if(!e.optString("type").equals("event")||!e.optString("topic").equals(TOPIC)||pending.isEmpty())return;
             Object payload=e.opt("payload");if(!(payload instanceof String))throw new IllegalArgumentException("payload must be a JSON string");JSONObject r=new JSONObject((String)payload);String cmd;if(correlated!=null){if(!pending.removeFirstOccurrence(correlated))return;cmd=correlated;}else cmd=pending.removeFirst();waitingSince=SystemClock.elapsedRealtime();lastStatus=waitingSince;
-            if(r.has("error")){reason.setText("Rejected: "+r.optString("error"));raw.setText(r.toString(2));if(cmd.equals("stop"))disconnect("STOP unconfirmed. Reconnect and try again.");controls();return;}
+            if(cmd.startsWith("@cfg/")){
+                if(configEditor!=null)configEditor.reply(cmd,r);
+                controls();return;
+            }
+            if(r.has("error")){reason.setText("Rejected: "+r.optString("error"));latestRaw=r.toString(2);if(configEditor!=null)configEditor.failed("Status rejected; reopen configuration.");String waitingAction=deferred.take();if(cmd.equals("stop")||"stop".equals(waitingAction)){disconnect("STOP unconfirmed. Reconnect and try again.");return;}controls();return;}
             String kind=r.optString("mode");if(!kind.equals("observe-only")&&!kind.equals("revforge-bench")&&!kind.equals("revforge-production"))throw new IllegalArgumentException("Unexpected hook response");
             if(!r.has("armed")||!(r.opt("armed") instanceof Boolean))throw new IllegalArgumentException("Missing armed state");
             hookReady=true;production=kind.equals("revforge-production");renderer=production||kind.equals("revforge-bench");bench=r.optBoolean("bench_enabled");armed=r.optBoolean("armed");mediaReady=r.optBoolean("started")&&r.optBoolean("focus")&&r.optInt("media_channel",-1)>=0;speedFresh=r.optBoolean("speed_fresh");hold=r.optBoolean("bench_hold");
-            speed.setText(renderer&& (speedFresh||hold) ? num(r,"speed_kph",1):"—");rpm.setText(renderer&&armed?num(r,"rpm",0):"—");gear.setText(renderer&&armed?num(r,"gear",0):"—");
-            JSONObject run=r.optJSONObject("runtime"),motion=r.optJSONObject("motion_diag");mode.setText(production?(run==null?"Production":run.optString("state","Production")):renderer?(armed?"ARMED • lab lease":"Revforge • stopped / unarmed"):"Probe • observe only");productionInfo.setText(run==null?"No runtime status":("Actual gain "+run.optInt("production_gain")+"% | Boost "+run.optInt("overboost_percent")+"% | Stereo "+run.optBoolean("stereo_active")+" | Width "+run.optInt("stereo_width_percent")+"%\nProfile: "+r.optString("vehicle_profile")+" | Motion: "+(motion==null?"—":motion.optString("motion_state"))+" | Gearbox: "+(motion!=null&&motion.optBoolean("cal_gearbox")?"CAL":"Legacy")));
-            link.setText((broker!=null?"Auto • ":"Hook connected • ")+kind);details.setText(renderer?"PCM "+r.optInt("rate")+" Hz / "+r.optInt("channels")+" ch  •  media "+(mediaReady?"ready":"not ready")+"\nSensor "+(speedFresh?"fresh":hold?"held":"stale")+"  •  bench "+(bench?"enabled":"disabled"):"Probe sensor channel: "+r.optString("context_sensor","—")+"  •  audio channels: "+r.optString("context_audio","—"));
-            counts.setText(renderer?"Observed "+r.optLong("observed")+"  •  mixed "+r.optLong("mixed")+"  •  skipped "+r.optLong("skipped"):"HU "+r.optLong("hu_packets")+"  •  MD "+r.optLong("md_packets")+"  •  candidates "+r.optLong("data_candidates"));
-            if(!dragging && renderer && r.has("gain")) { /* Preserve un-applied slider edits during status polls. */ if(cmd.startsWith("gain:")||!gainDirty)gain.setProgress(Math.max(0,Math.min(25,r.optInt("gain",18))));if(cmd.startsWith("gain:"))gainDirty=false; }
+            setTextIfChanged(speed,renderer&& (speedFresh||hold) ? num(r,"speed_kph",1):"—");setTextIfChanged(rpm,renderer&&armed?num(r,"rpm",0):"—");setTextIfChanged(gear,renderer&&armed?num(r,"gear",0):"—");
+            JSONObject run=r.optJSONObject("runtime"),motion=r.optJSONObject("motion_diag");setTextIfChanged(mode,production?(run==null?"Production":run.optString("state","Production")):renderer?(armed?"ARMED • lab lease":"Revforge • stopped / unarmed"):"Probe • observe only");setTextIfChanged(productionInfo,run==null?"No runtime status":("Actual gain "+run.optInt("production_gain")+"% | Boost "+run.optInt("overboost_percent")+"% | Stereo "+run.optBoolean("stereo_active")+" | Width "+run.optInt("stereo_width_percent")+"%\nProfile: "+r.optString("vehicle_profile")+" | Motion: "+(motion==null?"—":motion.optString("motion_state"))+" | Gearbox: "+(motion!=null&&motion.optBoolean("cal_gearbox")?"CAL":"Legacy")));
+            setTextIfChanged(link,(broker!=null?"Auto • authenticated • ":"Manual • authenticated • ")+kind);setTextIfChanged(details,renderer?"PCM "+r.optInt("rate")+" Hz / "+r.optInt("channels")+" ch  •  media "+(mediaReady?"ready":"not ready")+"\nSensor "+(speedFresh?"fresh":hold?"held":"stale")+"  •  bench "+(bench?"enabled":"disabled"):"Probe sensor channel: "+r.optString("context_sensor","—")+"  •  audio channels: "+r.optString("context_audio","—"));
+            setTextIfChanged(counts,renderer?"Observed "+r.optLong("observed")+"  •  mixed "+r.optLong("mixed")+"  •  skipped "+r.optLong("skipped"):"HU "+r.optLong("hu_packets")+"  •  MD "+r.optLong("md_packets")+"  •  candidates "+r.optLong("data_candidates"));
+            if(!dragging && renderer && r.has("gain")) { /* Preserve un-applied slider edits during status polls. */ if(cmd.startsWith("gain:")||!gainDirty){int value=Math.max(0,Math.min(25,r.optInt("gain",18)));if(gain.getProgress()!=value)gain.setProgress(value);}if(cmd.startsWith("gain:"))gainDirty=false; }
             manual=r.optBoolean("manual");rpmSource=r.optInt("rpm_source");gearSource=r.optInt("gear_source");JSONObject v=r.optJSONObject("vehicle"),st=r.optJSONObject("steering");steering=st!=null&&st.optBoolean("enabled");
-            vehicleInfo.setText(v==null?"Host does not expose raw vehicle data yet":"SDR: "+v.optInt("sdr_bytes")+" bytes  • Sensors "+v.optString("sensor_channels")+"\nRequested "+v.optString("requested")+"\nKeys "+v.optString("input_channels")+"\nSamples "+v.optString("samples")+"\nLast key "+v.optString("last_key")+(st==null?"":"\nMapping "+st.toString()));
-            huInfo.setText(sensorSummary(r.optJSONObject("sensor_diag"),motion));
-            reason.setText(r.optString("reason",kind.equals("observe-only")?"No audio modification in probe mode.":"—"));raw.setText(r.toString(2));controls();
+            setTextIfChanged(vehicleInfo,v==null?"Host does not expose raw vehicle data yet":"SDR: "+v.optInt("sdr_bytes")+" bytes  • Sensors "+v.optString("sensor_channels")+"\nRequested "+v.optString("requested")+"\nKeys "+v.optString("input_channels")+"\nSamples "+v.optString("samples")+"\nLast key "+v.optString("last_key")+(st==null?"":"\nMapping "+st.toString()));
+            setTextIfChanged(huInfo,sensorSummary(r.optJSONObject("sensor_diag"),motion));
+            setTextIfChanged(reason,r.optString("reason",kind.equals("observe-only")?"No audio modification in probe mode.":"—"));latestRaw=r.toString(2);
+            String action=deferred.take();if(action!=null&&authenticated()&&pending.isEmpty())send(action);controls();
         }catch(Exception ex){disconnect("Invalid hook response. Motor state unknown.");}
     }
     String sensorSummary(JSONObject d,JSONObject m){
@@ -162,10 +193,12 @@ public class MainActivity extends Activity {
     }
     boolean gainDirty=false;
     String num(JSONObject r,String key,int digits){double v=r.optDouble(key,Double.NaN);return Double.isFinite(v)?String.format(Locale.US,"%."+digits+"f",v):"—";}
-    void controls(){boolean idle=connected&&pending.isEmpty();productionPanel.setVisibility(production?View.VISIBLE:View.GONE);resumeBtn.setEnabled(idle&&production&&broker!=null);for(Button b:liveButtons)b.setEnabled(idle&&production&&broker!=null);
-        discoverBtn.setEnabled(idle&&hookReady);manualBtn.setEnabled(idle&&renderer);manualBtn.setText(manual?"Switch to Auto":"Switch to Manual");upBtn.setEnabled(idle&&renderer&&armed&&manual&&gearSource!=1);downBtn.setEnabled(upBtn.isEnabled());rpmBtn.setEnabled(idle&&renderer);gearBtn.setEnabled(idle&&renderer);rpmBtn.setText("RPM source: "+(rpmSource==1?"Real (fresh)":"Virtual"));gearBtn.setText("Gear source: "+(gearSource==1?"Real (1–6, fresh)":gearSource==2?"Hybrid P/N/R/D":"Virtual"));learnUp.setEnabled(idle&&renderer);learnDown.setEnabled(idle&&renderer);steerBtn.setEnabled(idle&&renderer);steerBtn.setText(steering?"Disable steering override":"Enable steering override (lab)");connect.setText(!hasTransport()?"Connect manually":"Disconnect");endpoint.setEnabled(!hasTransport());auto.setEnabled(!hasTransport());pairing.setEnabled(!hasTransport());refresh.setEnabled(idle);gain.setEnabled(hookReady&&renderer&&!production);apply.setEnabled(idle&&hookReady&&renderer&&!production);holdBtn.setEnabled(idle&&hookReady&&renderer&&bench&&!production);arm.setEnabled(idle&&hookReady&&renderer&&bench&&!production&&mediaReady&&(speedFresh||hold));stop.setEnabled(connected&&hookReady&&renderer&&!pending.contains("stop")&&(broker==null||idle));}
-    void disconnect(String why){++generation;WebSocket old=socket;socket=null;ReverseLink oldBroker=broker;broker=null;if(oldBroker!=null)oldBroker.close();connected=false;pending.clear();queuedShift=null;if(old!=null)old.cancel();hookReady=renderer=production=bench=armed=mediaReady=speedFresh=hold=manual=steering=false;vehicleInfo.setText("Disconnected");huInfo.setText("HU sensor diagnostics: disconnected");gainDirty=false;link.setText(why);speed.setText("—");rpm.setText("—");gear.setText("—");mode.setText("Hook disconnected • state unknown");details.setText("Media / focus / sensor: unknown");counts.setText("PCM packets: —");reason.setText("No confirmed live state. A remote bench lease can persist up to 60 s.");raw.setText("—");controls();}
-    @Override protected void onStart(){super.onStart();foreground=true;ui.post(tick);if(!hasTransport())openReverse(true);}
+    static void setTextIfChanged(TextView v,String text){if(!android.text.TextUtils.equals(v.getText(),text))v.setText(text);}
+    static void setEnabledIfChanged(View v,boolean enabled){if(v.isEnabled()!=enabled)v.setEnabled(enabled);}
+    void controls(){boolean idle=authenticated()&&deferred.controlsReady(pending.peekFirst());if(configButton!=null)setEnabledIfChanged(configButton,idle&&hookReady&&(configEditor==null||!configEditor.busy()));setEnabledIfChanged(resumeBtn,idle&&production&&authenticated());for(Button b:liveButtons)setEnabledIfChanged(b,idle&&production&&authenticated());if(!connected)setTextIfChanged(productionInfo,"Connect with your pairing key to enable controls.");else if(!hookReady)setTextIfChanged(productionInfo,"Waiting for WASM hook status.");else if(!production)setTextIfChanged(productionInfo,"Production disabled. Enable production-enabled in WASM settings and reconnect AA if needed.");
+        setEnabledIfChanged(discoverBtn,idle&&hookReady);setEnabledIfChanged(manualBtn,idle&&renderer);setTextIfChanged(manualBtn,manual?"Switch to Auto":"Switch to Manual");setEnabledIfChanged(upBtn,idle&&renderer&&armed&&manual&&gearSource!=1);setEnabledIfChanged(downBtn,upBtn.isEnabled());setEnabledIfChanged(rpmBtn,idle&&renderer);setEnabledIfChanged(gearBtn,idle&&renderer);setTextIfChanged(rpmBtn,"RPM source: "+(rpmSource==1?"Real (fresh)":"Virtual"));setTextIfChanged(gearBtn,"Gear source: "+(gearSource==1?"Real (1–6, fresh)":gearSource==2?"Hybrid P/N/R/D":"Virtual"));setEnabledIfChanged(learnUp,idle&&renderer);setEnabledIfChanged(learnDown,idle&&renderer);setEnabledIfChanged(steerBtn,idle&&renderer);setTextIfChanged(steerBtn,steering?"Disable steering override":"Enable steering override (lab)");setTextIfChanged(connect,!hasTransport()?"Connect manually":"Disconnect");setEnabledIfChanged(endpoint,!hasTransport());setEnabledIfChanged(auto,!hasTransport());setEnabledIfChanged(pairing,!hasTransport());setEnabledIfChanged(refresh,idle);setEnabledIfChanged(gain,hookReady&&renderer&&!production);setEnabledIfChanged(apply,idle&&hookReady&&renderer&&!production);setEnabledIfChanged(holdBtn,idle&&hookReady&&renderer&&bench&&!production);setEnabledIfChanged(arm,idle&&hookReady&&renderer&&bench&&!production&&mediaReady&&(speedFresh||hold));setEnabledIfChanged(stop,authenticated()&&hookReady&&renderer&&deferred.stopReady(pending.peekFirst()));}
+    void disconnect(String why){if(configEditor!=null)configEditor.disconnected();++generation;WebSocket old=socket;socket=null;manualWire=null;ReverseLink oldBroker=broker;broker=null;if(oldBroker!=null)oldBroker.close();connected=false;pending.clear();deferred.clear();latestRaw="—";queuedShift=null;if(old!=null)old.cancel();hookReady=renderer=production=bench=armed=mediaReady=speedFresh=hold=manual=steering=false;vehicleInfo.setText("Disconnected");huInfo.setText("HU sensor diagnostics: disconnected");gainDirty=false;link.setText(why);speed.setText("—");rpm.setText("—");gear.setText("—");mode.setText("Hook disconnected • state unknown");details.setText("Media / focus / sensor: unknown");counts.setText("PCM packets: —");reason.setText("No confirmed live state. A remote bench lease can persist up to 60 s.");raw.setText("—");controls();}
+    @Override protected void onStart(){super.onStart();foreground=true;ui.post(tick);if(!hasTransport()&&endpoint.getText().toString().trim().isEmpty())openReverse(true);}
     @Override protected void onStop(){foreground=false;ui.removeCallbacks(tick);if(hasTransport())disconnect("Controller left foreground. Remote lease may remain active.");super.onStop();}
     @Override protected void onDestroy(){ui.removeCallbacksAndMessages(null);if(socket!=null)socket.cancel();if(broker!=null)broker.close();client.dispatcher().executorService().shutdown();client.connectionPool().evictAll();super.onDestroy();}
 }
