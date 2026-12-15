@@ -38,7 +38,7 @@ pub fn entries()->Vec<CustomConfigSection>{
  tune.push(integer("engine-redline-rpm","Override redline RPM (1500–22000); 0 = preset",0));tune.push(integer("engine-displacement-cc","Override displacement (100–16000 cc); 0 = preset",0));tune.push(integer("engine-bore-mm","Override bore (35–150 mm); 0 = preset",0));tune.push(integer("engine-boost-centibar","Override boost (0–400 centibar); -1 = preset",-1));
  let mut motion=vec![boolean("advanced-physics","Android-derived road load and speed/grade physics",false),entry("vehicle-profile-si","string","Actual vehicle SI JSON; blank = generic",DEFAULT_PROFILE,None),select("rpm-source","RPM source (real with virtual fallback)","virtual",&["virtual","real"]),select("gear-source","Gear source (real with virtual fallback)","virtual",&["virtual","real","hybrid"]),boolean("manual-gear","Default manual gear selection",false)];
  motion.extend([select("hu-imu-axis","HU accelerometer: auto learns axis/offset from real speed; off by default", "off", &["off","auto","+x","-x","+y","-y","+z","-z"]),select("hu-pitch-grade","Experimental compass pitch sign for grade; off unless verified","off",&["off","positive-up","negative-up"]),boolean("hu-parking-assist","Suppress traction load at rest with confirmed parking brake (not gear P)",false),boolean("cal-gearbox","Opt-in CAL-derived load-aware shift model; legacy retained by default",false),select("drive-mode","Automatic shift character (CAL gearbox)","sport",&["eco","comfort","sport","track"]),integer("shift-duration-ms","CAL gearbox shift duration (100–1200 ms)",280),boolean("speed-interpolation","Short causal speed ramp and bounded prediction",true),boolean("gps-speed-fusion","Use recent compatible HU GNSS speed as render-only assist",true),integer("virtual-idle-rpm","Virtual idle RPM (500–2500)",850),integer("wheel-radius-mm","Effective rolling radius (200–500 mm)",330),integer("final-drive-x100","Final drive ratio x100 (100–800)",355),integer("upshift-redline-percent","Upshift at 55–95% of engine redline",85),integer("downshift-rpm","Downshift threshold RPM (600–2500)",1450),entry("virtual-gear-ratios","string","2–10 descending ratios (0.25–6.0), comma separated","3.5,2.2,1.55,1.19,0.94,0.78",None)]);
- let prod=vec![boolean("production-enabled","Continuous PCM mixing; requires real fresh speed and media focus; reconnect after changing mode",false),boolean("production-auto-start","Auto-start on valid media and real speed; reconnect after changing",true),integer("production-gain-percent","Production motor gain (0–65)",40),integer("production-music-percent","Production music volume (60–100)",100),boolean("production-normalize","Bounded motor RMS normalization and overlay limiter",true),boolean("production-local-control","Allow unauthenticated LAN WebSocket control; leave off for normal use",false)];
+ let prod=vec![boolean("companion-ui-enabled","Enable authenticated Companion car UI (live controls)",false),boolean("production-enabled","Continuous PCM mixing; requires real fresh speed and media focus; reconnect after changing mode",false),boolean("production-auto-start","Auto-start on valid media and real speed; reconnect after changing",true),integer("production-gain-percent","Production motor gain (0–65)",40),integer("production-music-percent","Production music volume (60–100)",100),boolean("production-normalize","Bounded motor RMS normalization and overlay limiter",true),boolean("production-local-control","Allow unauthenticated LAN WebSocket control; leave off for normal use",false)];
  let bench=vec![boolean("bench-enabled","Allow explicit lab arm. Never use while driving.",false),boolean("bench-test-speed-enabled","Synthetic speed ONLY on stationary lab/DHU; explicit arm still required",false),integer("bench-test-speed-kph","Synthetic speed (0–160 km/h)",36),integer("bench-test-throttle-percent","Synthetic load/throttle (0–100)",35),integer("bench-test-duration-sec","Arm lease in seconds (1–60)",60)];
  vec![CustomConfigSection{title:"VirtualDrive — Production (RC)".into(),values:prod},CustomConfigSection{title:"VirtualDrive — Audio".into(),values:audio},CustomConfigSection{title:"VirtualDrive — Engine tuning".into(),values:tune},CustomConfigSection{title:"VirtualDrive — Vehicle physics".into(),values:motion},CustomConfigSection{title:"VirtualDrive — DHU bench".into(),values:bench}]
 }
@@ -103,4 +103,25 @@ pub fn apply(name:&str){
  for (i,k) in COMPONENTS.iter().enumerate(){let key=format!("mix-{k}-percent");if wants(&key){render::vd_set_setting(20+i as i32,number(&key,GAINS[i]));}}
  }
  if all||name.starts_with("engine-")||name.starts_with("custom-engine-"){apply_engine();}
+}
+
+
+#[cfg(feature = "renderer")]
+pub(super) fn ui_presets() -> Vec<(String, String)> {
+    serde_json::from_str::<Vec<Value>>(PRESETS).unwrap_or_default().into_iter().filter_map(|p| {
+        let id = p["id"].as_str()?;
+        if !IDS.contains(&id) { return None; }
+        Some((id.to_string(), p["name"].as_str().unwrap_or(id).to_string()))
+    }).collect()
+}
+#[cfg(feature = "renderer")]
+pub(super) fn ui_factory_preset(id: &str) -> bool {
+    // A live factory override only. The persistent custom-engine selection is not modified.
+    if !IDS.contains(&id) { return false; }
+    let Ok(catalog) = serde_json::from_str::<Vec<Value>>(PRESETS) else { return false; };
+    let Some(p) = catalog.iter().find(|p| p["id"].as_str() == Some(id)) else { return false; };
+    let Ok(c) = std::ffi::CString::new(id) else { return false; };
+    unsafe { render::vd_set_engine(c.as_ptr(), std::ptr::null(), 0,
+        p["redlineRpm"].as_f64().unwrap_or(6000.0), p["boostBar"].as_f64().unwrap_or(0.0)); }
+    true
 }

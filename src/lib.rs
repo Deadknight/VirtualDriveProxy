@@ -4,6 +4,8 @@ wit_bindgen::generate!({path:"wit",world:"packet-hook"});
 use aa::packet::{app_services, vehicle_data, ws_events, host, types::{CustomConfigEntry, ProxyType}};
 struct Hook;
 mod settings;
+#[cfg(feature = "renderer")]
+mod car_ui;
 use serde_json::{Value,json};
 use std::cell::RefCell;
 #[derive(Default)] struct Keys { session:u64, up:Option<u64>, down:Option<u64>, enabled:bool, learn:i32, last:u64, pressed:Option<u64>, rpm:i32, gear:i32 }
@@ -139,6 +141,8 @@ impl Guest for Hook {
         // Unique request topic for optional Companion IPC bridge; old clients still work.
         let bridge=topic.strip_prefix("virtualdrive.control.").map(|id|id.len()==32 && id.bytes().all(|b|b.is_ascii_hexdigit())).unwrap_or(false);
         if topic!=TOPIC && !bridge{return String::new();}
+        #[cfg(feature = "renderer")]
+        if payload.starts_with("ui:") { return car_ui::handle(&payload); }
         #[cfg(feature="renderer")] {
             match payload.as_str(){"status"|"discover"=>{},
             p if p.starts_with("audio:")=>{if host::get_config("production-local-control").as_deref()!=Some("true"){return "{\"error\":\"Live override disabled; use Companion config API or explicit trusted-lab local control\"}".into();}let Some((key,val))=p[6..].split_once(':')else{return "{\"error\":\"invalid audio command\"}".into();};let (id,lo,hi)=match key{"gain"=>(30,0,65),"music"=>(31,60,100),"overboost"=>(35,100,200),"stereo"=>(36,0,1),"width"=>(37,0,100),"duck"=>(38,0,1),"duck-percent"=>(39,0,40),"cal-gearbox"=>(40,0,1),"drive-mode"=>(41,0,4),"shift-ms"=>(42,100,1200),"background"=>(46,0,100),"spatial"=>(47,0,1),"engine-position"=>(48,0,2),"exhaust-position"=>(49,0,3),"spatial-listener"=>(50,0,2),"reflections"=>(51,0,100),"bass-focus"=>(52,0,100),_=>return "{\"error\":\"unknown setting\"}".into()};let Ok(n)=val.parse::<i32>()else{return "{\"error\":\"invalid setting value\"}".into();};if n<lo||n>hi||(id==41&&n==3){return "{\"error\":\"setting out of range\"}".into();}unsafe{render::vd_set_setting(id,n);}},
