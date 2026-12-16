@@ -40,11 +40,27 @@ int main(){
  // Invalid profile remains blocked even after focus recovers.
  vd_set_profile_valid(0);send(0,19,u(1,1));assert(!pcm(12));vd_set_profile_valid(1);assert(pcm(13));
  send(0,15,{});assert(!pcm(14));session();assert(!pcm(15));speed();assert(pcm(16));
- B fragment=audio(17),orig=fragment;assert(!vd_packet(1,4,1,0,fragment.data(),fragment.size())&&fragment==orig);assert(!pcm(18));send(0,19,u(1,1));assert(pcm(19));
- // Duplicate PTS must not be forwarded as a modified frame.
- assert(!pcm(19));assert(!pcm(20));
+ B fragment=audio(17),orig=fragment;assert(!vd_packet(1,4,1,0,fragment.data(),fragment.size())&&fragment==orig);assert(pcm(18));assert(pcm(19));
+ // Duplicate PTS must not be forwarded as a modified frame, but must not latch a block.
+ assert(!pcm(19));assert(pcm(20));
  // Production never uses bench music mute or the old bench gain.
  assert(state("\"production_music\":100"));vd_set_setting(31,0);assert(state("\"production_music\":60"));vd_set_setting(30,100);assert(state("\"production_gain\":65"));
+ #ifdef VD_TEST_CLOCK
+ // Transient protection releases by itself; no new focus notification is needed.
+ {vd_reset();vd_set_production(1,1);B d=discovery();B ps=u(1,7);add(ps,msg(10,{}));add(d,msg(1,ps));send(0,6,d);send(4,32768,u(1,1));B st=u(1,1);add(st,u(2,0));send(4,32769,st);send(0,19,u(1,1));speed();
+  unsigned i=100;assert(pcm(i++));
+  send(0,24,u(1,1));assert(pcm(i++));                       // call availability is not a call
+  send(7,32769,u(2,4));assert(pcm(i++));                    // phone status without calls
+  B bad=audio(i);assert(!vd_packet(1,4,1,0,bad.data(),bad.size()));++i;assert(pcm(i++)); // fragment does not latch
+  assert(!pcm(i-1));assert(pcm(i++));                       // duplicate PTS skipped only
+  send(5,0,{});assert(!pcm(i++));advance(1500);speed();assert(!pcm(i++));advance(1100);speed();assert(pcm(i++));assert(state("playing"));
+  send(0,17,u(1,1));advance(5000);speed();assert(!pcm(i++));assert(state("safe-bypass"));
+  send(0,19,u(1,1));speed();assert(!pcm(i++));               // focus does not override voice session
+  send(0,17,u(1,2));speed();assert(!pcm(i++));advance(1100);speed();assert(pcm(i++));
+  B call=msg(1,u(1,1));send(7,32769,call);advance(5000);speed();assert(!pcm(i++));
+  send(7,32769,u(2,4));speed();assert(!pcm(i++));advance(1100);speed();assert(pcm(i++));
+  std::puts("PASS: transient protection auto-release, call availability, phone status, voice session, fragment/PTS no latch");}
+ #endif
  vd_reset();vd_set_production(1,0);session();speed();assert(!pcm(1));assert(vd_resume());assert(pcm(2));
  #ifdef VD_TEST_CLOCK
  for(unsigned i=3;i<70;++i){advance(1000);speed();assert(pcm(i));}assert(state("playing"));
