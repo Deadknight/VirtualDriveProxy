@@ -45,6 +45,9 @@ int main(){
  assert(!pcm(19));assert(pcm(20));
  // Production never uses bench music mute or the old bench gain.
  assert(state("\"production_music\":100"));vd_set_setting(31,0);assert(state("\"production_music\":60"));vd_set_setting(30,100);assert(state("\"production_gain\":65"));
+ // Reduced synthesis rate (render-rate 16000 => divisor 3) still mixes continuously at the media rate.
+ {vd_reset();vd_set_setting(60,3);vd_set_production(1,1);session();speed();int mixed=0;for(unsigned i=200;i<260;++i){if(i%20==0)speed();mixed+=pcm(i);}assert(mixed>=58);assert(state("playing"));
+  assert(std::strstr(vd_audio_status(),"\"nonfinite_samples\":0"));vd_set_setting(60,1);std::puts("PASS: reduced render rate with upsampling");}
  #ifdef VD_TEST_CLOCK
  // Transient protection releases by itself; no new focus notification is needed.
  {vd_reset();vd_set_production(1,1);B d=discovery();B ps=u(1,7);add(ps,msg(10,{}));add(d,msg(1,ps));send(0,6,d);send(4,32768,u(1,1));B st=u(1,1);add(st,u(2,0));send(4,32769,st);send(0,19,u(1,1));speed();
